@@ -41,7 +41,7 @@ use crate::{
             TrustedKeySourcePb,
         },
         common::LimiterConfig,
-        peer_rpc::{DirectConnectorRpcServer, PeerIdentityType},
+        peer_rpc::{DirectConnectorRpcServer, PeerIdentityType, TrustedCredentialPubkey},
     },
     tunnel::packet_def::{PacketType, ZCPacket},
     use_global_var,
@@ -190,9 +190,11 @@ impl ForeignNetworkEntry {
         let (peer_rpc, rpc_transport_sender) = Self::build_rpc_tspt(my_peer_id, peer_map.clone());
 
         peer_rpc.rpc_server().registry().register(
-            DirectConnectorRpcServer::new(DirectConnectorManagerRpcServer::new(
-                foreign_global_ctx.clone(),
-            )),
+            DirectConnectorRpcServer::new(
+                DirectConnectorManagerRpcServer::new_without_entitlement(
+                    foreign_global_ctx.clone(),
+                ),
+            ),
             &network.network_name,
         );
 
@@ -882,6 +884,26 @@ impl ForeignNetworkManager {
                     remote_static_pubkey,
                 )
             })
+    }
+
+    pub(crate) async fn get_existing_credential_info_by_pubkey(
+        &self,
+        network_name: &str,
+        remote_static_pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        let entry = self.data.get_network_entry(network_name)?;
+        if let Some(credential) = entry
+            .global_ctx
+            .get_credential_manager()
+            .get_trusted_credential_by_pubkey(remote_static_pubkey)
+        {
+            return Some(credential);
+        }
+
+        entry
+            .peer_map
+            .get_credential_info_by_pubkey(remote_static_pubkey)
+            .await
     }
 
     fn build_trusted_key_items(entry: &ForeignNetworkEntry) -> Vec<TrustedKeyInfoPb> {

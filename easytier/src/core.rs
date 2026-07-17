@@ -1435,7 +1435,7 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
             ",
             config_file,
             control.permission,
-            cfg.dump()
+            cfg.dump_redacted()
         );
         manager.run_network_instance(cfg, true, control)?;
     }
@@ -1452,7 +1452,7 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
             {}\n\
             -----------------------------------\n\
             ",
-            cfg.dump()
+            cfg.dump_redacted()
         );
         manager.run_network_instance(cfg, true, ConfigFileControl::STATIC_CONFIG)?;
     }

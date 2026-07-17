@@ -48,7 +48,7 @@ use crate::{
         },
         peer_rpc::{
             ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
-            RouteForeignNetworkSummary,
+            RouteForeignNetworkSummary, TrustedCredentialPubkey,
         },
     },
     tunnel::{
@@ -71,6 +71,8 @@ use super::{
     relay_peer_map::RelayPeerMap,
     route_trait::{ArcRoute, Route},
 };
+
+const DIRECT_TCP_ENTITLEMENT_GROUP: &str = "easytier:direct-tcp";
 
 struct RpcTransport {
     my_peer_id: PeerId,
@@ -624,6 +626,83 @@ impl PeerManager {
         }
     }
 
+    fn direct_tcp_entitlement_allowed(is_credential_peer: bool, groups: &[String]) -> bool {
+        !is_credential_peer
+            || groups
+                .iter()
+                .any(|group| group == DIRECT_TCP_ENTITLEMENT_GROUP)
+    }
+
+    fn credential_has_direct_tcp_entitlement(credential: Option<&TrustedCredentialPubkey>) -> bool {
+        credential
+            .map(|credential| Self::direct_tcp_entitlement_allowed(true, &credential.groups))
+            .unwrap_or(false)
+    }
+
+    async fn peer_has_direct_tcp_entitlement_group(&self, peer_id: PeerId) -> bool {
+        let route = self.get_route();
+        let groups = route.get_peer_groups(peer_id);
+        let entitled = Self::direct_tcp_entitlement_allowed(true, groups.as_ref());
+        if !entitled {
+            tracing::warn!(
+                peer_id,
+                required_group = DIRECT_TCP_ENTITLEMENT_GROUP,
+                "direct TCP denied for credential peer without entitlement"
+            );
+        }
+
+        entitled
+    }
+
+    async fn credential_pubkey_has_direct_tcp_entitlement(
+        &self,
+        network_name: &str,
+        peer_pubkey: &[u8],
+    ) -> bool {
+        let local_network_name = self.global_ctx.get_network_name();
+        let credential = if network_name == local_network_name.as_str() {
+            self.global_ctx
+                .get_credential_manager()
+                .get_trusted_credential_by_pubkey(peer_pubkey)
+                .or_else(|| self.get_route().get_credential_info_by_pubkey(peer_pubkey))
+        } else {
+            self.foreign_network_manager
+                .get_existing_credential_info_by_pubkey(network_name, peer_pubkey)
+                .await
+        };
+
+        let entitled = Self::credential_has_direct_tcp_entitlement(credential.as_ref());
+        if !entitled {
+            tracing::warn!(
+                network_name,
+                credential_metadata_found = credential.is_some(),
+                required_group = DIRECT_TCP_ENTITLEMENT_GROUP,
+                "direct TCP denied for credential pubkey without entitlement"
+            );
+        }
+
+        entitled
+    }
+
+    pub async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
+        let route = self.get_route();
+        let peer_info = route.get_peer_info(peer_id).await;
+        let is_credential_peer = matches!(
+            self.peers.get_peer_identity_type(peer_id),
+            Some(PeerIdentityType::Credential)
+        ) || peer_info
+            .as_ref()
+            .and_then(|info| info.feature_flag.as_ref())
+            .map(|flags| flags.is_credential_peer)
+            .unwrap_or(false);
+
+        if !is_credential_peer {
+            return true;
+        }
+
+        self.peer_has_direct_tcp_entitlement_group(peer_id).await
+    }
+
     #[tracing::instrument]
     pub async fn try_direct_connect<C>(&self, connector: C) -> Result<(PeerId, PeerConnId), Error>
     where
@@ -768,6 +847,26 @@ impl PeerManager {
         }
 
         conn.set_is_hole_punched(!is_directly_connected);
+
+        let conn_info = conn.get_conn_info();
+        if conn_info
+            .tunnel
+            .as_ref()
+            .map(|info| info.tunnel_type == "tcp")
+            .unwrap_or(false)
+            && matches!(conn.get_peer_identity_type(), PeerIdentityType::Credential)
+            && !self
+                .credential_pubkey_has_direct_tcp_entitlement(
+                    &peer_network_name,
+                    &conn_info.noise_remote_static_pubkey,
+                )
+                .await
+        {
+            self.release_reserved_peer_id(&peer_network_name);
+            return Err(Error::SecretKeyError(
+                "direct TCP entitlement denied".to_string(),
+            ));
+        }
 
         let add_peer_ret = if is_local_network {
             self.add_new_peer_conn(conn).await
@@ -1126,13 +1225,34 @@ impl PeerManager {
 
                     compress_rx_bytes_after.add(ret.buf_len() as u64);
 
-                    if !acl_filter.process_packet_with_acl(
-                        &ret,
-                        true,
-                        global_ctx.get_ipv4().map(|x| x.address()),
-                        |dst| global_ctx.is_ip_local_ipv6(&dst),
-                        &route,
-                    ) {
+                    let source_peer_id = {
+                        let direct_identity = peers.get_peer_identity_type(from_peer_id);
+                        let route_identity = route
+                            .get_peer_info(from_peer_id)
+                            .await
+                            .and_then(|info| info.feature_flag)
+                            .map(|flags| flags.is_credential_peer)
+                            .unwrap_or(false);
+                        if matches!(direct_identity, Some(PeerIdentityType::Credential))
+                            || route_identity
+                        {
+                            Some(from_peer_id)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if !acl_filter
+                        .process_packet_with_acl(
+                            &ret,
+                            true,
+                            source_peer_id,
+                            global_ctx.get_ipv4().map(|x| x.address()),
+                            |dst| global_ctx.is_ip_local_ipv6(&dst),
+                            &route,
+                        )
+                        .await
+                    {
                         continue;
                     }
 
@@ -1406,13 +1526,12 @@ impl PeerManager {
 
     async fn run_nic_packet_process_pipeline(&self, data: &mut ZCPacket) -> bool {
         // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
-        if !self.global_ctx.get_acl_filter().process_packet_with_acl(
-            data,
-            false,
-            None,
-            |_| false,
-            &self.get_route(),
-        ) {
+        if !self
+            .global_ctx
+            .get_acl_filter()
+            .process_packet_with_acl(data, false, None, None, |_| false, &self.get_route())
+            .await
+        {
             return false;
         }
 
@@ -1959,7 +2078,7 @@ impl PeerManager {
                 .iter()
                 .map(|x| x.to_string())
                 .collect(),
-            config: self.global_ctx.config.dump(),
+            config: self.global_ctx.config.dump_redacted(),
             version: EASYTIER_VERSION.to_string(),
             feature_flag: Some(self.global_ctx.get_feature_flags()),
             ip_list: Some(self.global_ctx.get_ip_collector().collect_ip_addrs().await),
@@ -2149,7 +2268,7 @@ mod tests {
         },
         proto::{
             common::{CompressionAlgoPb, NatType},
-            peer_rpc::SecureAuthLevel,
+            peer_rpc::{SecureAuthLevel, TrustedCredentialPubkey},
         },
         tunnel::{
             TunnelConnector, TunnelListener,
@@ -2160,7 +2279,7 @@ mod tests {
         },
     };
 
-    use super::PeerManager;
+    use super::{DIRECT_TCP_ENTITLEMENT_GROUP, PeerManager};
 
     async fn create_lazy_peer_manager() -> Arc<PeerManager> {
         let peer_mgr = create_mock_peer_manager_with_mock_stun(NatType::Unknown).await;
@@ -2218,6 +2337,45 @@ mod tests {
         assert!(!recent_have_traffic.contains_key(&direct_peer));
         assert!(recent_have_traffic.contains_key(&active_peer));
         assert!(recent_have_traffic.contains_key(&future_peer));
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_allows_non_credential_peers_without_group() {
+        assert!(PeerManager::direct_tcp_entitlement_allowed(false, &[]));
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_requires_group_for_credential_peers() {
+        assert!(!PeerManager::direct_tcp_entitlement_allowed(
+            true,
+            &["ordinary".to_string()]
+        ));
+        assert!(PeerManager::direct_tcp_entitlement_allowed(
+            true,
+            &[DIRECT_TCP_ENTITLEMENT_GROUP.to_string()]
+        ));
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_reads_credential_metadata_groups() {
+        let mut credential = TrustedCredentialPubkey {
+            pubkey: vec![1; 32],
+            groups: vec!["ordinary".to_string()],
+            allow_relay: false,
+            expiry_unix: i64::MAX,
+            allowed_proxy_cidrs: Vec::new(),
+            reusable: Some(true),
+        };
+
+        assert!(!PeerManager::credential_has_direct_tcp_entitlement(Some(
+            &credential
+        )));
+        assert!(!PeerManager::credential_has_direct_tcp_entitlement(None));
+
+        credential.groups = vec![DIRECT_TCP_ENTITLEMENT_GROUP.to_string()];
+        assert!(PeerManager::credential_has_direct_tcp_entitlement(Some(
+            &credential
+        )));
     }
 
     #[tokio::test]

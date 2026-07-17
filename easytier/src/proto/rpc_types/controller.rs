@@ -28,6 +28,14 @@ pub trait Controller: Send + Sync + Clone + 'static {
         None
     }
 
+    fn set_peer_ids(&mut self, _from_peer: u32, _to_peer: u32) {}
+    fn source_peer_id(&self) -> Option<u32> {
+        None
+    }
+    fn destination_peer_id(&self) -> Option<u32> {
+        None
+    }
+
     fn set_raw_output(&mut self, _raw_output: Bytes) {}
     fn get_raw_output(&self) -> Option<Bytes> {
         None
@@ -46,6 +54,23 @@ pub struct BaseController {
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
     pub tunnel_info: Option<TunnelInfo>,
+    pub from_peer: Option<u32>,
+    pub to_peer: Option<u32>,
+}
+
+impl BaseController {
+    pub fn set_peer_ids(&mut self, from_peer: u32, to_peer: u32) {
+        self.from_peer = Some(from_peer);
+        self.to_peer = Some(to_peer);
+    }
+
+    pub fn source_peer_id(&self) -> Option<u32> {
+        self.from_peer
+    }
+
+    pub fn destination_peer_id(&self) -> Option<u32> {
+        self.to_peer
+    }
 }
 
 impl Controller for BaseController {
@@ -88,6 +113,18 @@ impl Controller for BaseController {
     fn set_tunnel_info(&mut self, tunnel_info: Option<TunnelInfo>) {
         self.tunnel_info = tunnel_info;
     }
+
+    fn set_peer_ids(&mut self, from_peer: u32, to_peer: u32) {
+        BaseController::set_peer_ids(self, from_peer, to_peer);
+    }
+
+    fn source_peer_id(&self) -> Option<u32> {
+        BaseController::source_peer_id(self)
+    }
+
+    fn destination_peer_id(&self) -> Option<u32> {
+        BaseController::destination_peer_id(self)
+    }
 }
 
 impl Default for BaseController {
@@ -100,6 +137,27 @@ impl Default for BaseController {
                 raw_output: None,
             })),
             tunnel_info: None,
+            from_peer: None,
+            to_peer: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BaseController, Controller};
+
+    #[test]
+    fn base_controller_carries_rpc_peer_ids() {
+        let mut ctrl = BaseController::default();
+        assert_eq!(ctrl.source_peer_id(), None);
+        assert_eq!(ctrl.destination_peer_id(), None);
+
+        Controller::set_peer_ids(&mut ctrl, 10, 20);
+
+        assert_eq!(Controller::source_peer_id(&ctrl), Some(10));
+        assert_eq!(Controller::destination_peer_id(&ctrl), Some(20));
+        assert_eq!(ctrl.source_peer_id(), Some(10));
+        assert_eq!(ctrl.destination_peer_id(), Some(20));
     }
 }

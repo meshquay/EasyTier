@@ -253,6 +253,9 @@ pub trait ConfigLoader: Send + Sync {
     fn set_network_config_source(&self, _source: Option<ConfigSource>) {}
 
     fn dump(&self) -> String;
+    fn dump_redacted(&self) -> String {
+        self.dump()
+    }
 }
 
 pub trait LoggingConfigLoader {
@@ -633,6 +636,56 @@ impl TomlConfigLoader {
         }
 
         serde_json::from_value(serde_json::Value::Object(merged_hashmap)).unwrap()
+    }
+
+    fn redact_secrets(config: &mut Config) {
+        if let Some(identity) = config.network_identity.as_mut()
+            && identity.network_secret.is_some()
+        {
+            identity.network_secret = Some("<redacted>".to_string());
+            identity.network_secret_digest = None;
+        }
+
+        if let Some(secure_mode) = config.secure_mode.as_mut()
+            && secure_mode.local_private_key.is_some()
+        {
+            secure_mode.local_private_key = Some("<redacted>".to_string());
+        }
+    }
+
+    fn dump_internal(&self, redact: bool) -> String {
+        let default_flags_json = serde_json::to_string(&gen_default_flags()).unwrap();
+        let default_flags_hashmap =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&default_flags_json)
+                .unwrap();
+
+        let cur_flags_json = serde_json::to_string(&self.get_flags()).unwrap();
+        let cur_flags_hashmap =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cur_flags_json)
+                .unwrap();
+
+        let mut flag_map: serde_json::Map<String, serde_json::Value> = Default::default();
+        for (key, value) in default_flags_hashmap {
+            if let Some(v) = cur_flags_hashmap.get(&key)
+                && *v != value
+            {
+                flag_map.insert(key, v.clone());
+            }
+        }
+
+        let mut config = self.config.lock().unwrap().clone();
+        Self::normalize_config_source(&mut config);
+        if redact {
+            Self::redact_secrets(&mut config);
+        }
+        config.flags = Some(flag_map);
+        if config.stun_servers == Some(StunInfoCollector::get_default_servers()) {
+            config.stun_servers = None;
+        }
+        if config.stun_servers_v6 == Some(StunInfoCollector::get_default_servers_v6()) {
+            config.stun_servers_v6 = None;
+        }
+        toml::to_string_pretty(&config).unwrap()
     }
 }
 
@@ -1032,35 +1085,11 @@ impl ConfigLoader for TomlConfigLoader {
     }
 
     fn dump(&self) -> String {
-        let default_flags_json = serde_json::to_string(&gen_default_flags()).unwrap();
-        let default_flags_hashmap =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&default_flags_json)
-                .unwrap();
+        self.dump_internal(false)
+    }
 
-        let cur_flags_json = serde_json::to_string(&self.get_flags()).unwrap();
-        let cur_flags_hashmap =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cur_flags_json)
-                .unwrap();
-
-        let mut flag_map: serde_json::Map<String, serde_json::Value> = Default::default();
-        for (key, value) in default_flags_hashmap {
-            if let Some(v) = cur_flags_hashmap.get(&key)
-                && *v != value
-            {
-                flag_map.insert(key, v.clone());
-            }
-        }
-
-        let mut config = self.config.lock().unwrap().clone();
-        Self::normalize_config_source(&mut config);
-        config.flags = Some(flag_map);
-        if config.stun_servers == Some(StunInfoCollector::get_default_servers()) {
-            config.stun_servers = None;
-        }
-        if config.stun_servers_v6 == Some(StunInfoCollector::get_default_servers_v6()) {
-            config.stun_servers_v6 = None;
-        }
-        toml::to_string_pretty(&config).unwrap()
+    fn dump_redacted(&self) -> String {
+        self.dump_internal(true)
     }
 }
 
@@ -1425,6 +1454,40 @@ source = "user"
             ConfigSource::User
         );
         assert!(!explicit_user.dump().contains("[source]"));
+    }
+
+    #[test]
+    fn dump_redacted_removes_authority_secrets_without_mutating_config() {
+        let config = TomlConfigLoader::new_from_str(
+            r#"
+[network_identity]
+network_name = "giga-a09"
+network_secret = "super-secret-network-value"
+
+[secure_mode]
+enabled = true
+local_private_key = "super-secret-private-key"
+local_public_key = "public-key"
+"#,
+        )
+        .unwrap();
+
+        let redacted = config.dump_redacted();
+
+        assert!(redacted.contains("<redacted>"));
+        assert!(!redacted.contains("super-secret-network-value"));
+        assert!(!redacted.contains("super-secret-private-key"));
+        assert!(redacted.contains("local_public_key = \"public-key\""));
+        assert_eq!(
+            config.get_network_identity().network_secret.as_deref(),
+            Some("super-secret-network-value")
+        );
+        assert_eq!(
+            config
+                .get_secure_mode()
+                .and_then(|secure_mode| secure_mode.local_private_key),
+            Some("super-secret-private-key".to_string())
+        );
     }
 
     #[test]

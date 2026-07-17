@@ -552,6 +552,16 @@ impl DirectConnectorManagerData {
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> Result<(), Error> {
+        if !self
+            .peer_manager
+            .check_direct_tcp_entitlement(dst_peer_id)
+            .await
+        {
+            return Err(
+                anyhow::anyhow!("peer {} is not entitled for direct TCP", dst_peer_id).into(),
+            );
+        }
+
         let enable_ipv6 = self.global_ctx.get_flags().enable_ipv6;
         let available_listeners = ip_list
             .listeners
@@ -628,6 +638,16 @@ impl DirectConnectorManagerData {
         self: Arc<DirectConnectorManagerData>,
         dst_peer_id: PeerId,
     ) -> Result<(), Error> {
+        if !self
+            .peer_manager
+            .check_direct_tcp_entitlement(dst_peer_id)
+            .await
+        {
+            return Err(
+                anyhow::anyhow!("peer {} is not entitled for direct TCP", dst_peer_id).into(),
+            );
+        }
+
         let mut backoff =
             udp_hole_punch::BackOff::new(vec![1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000]);
         let mut attempt = 0;
@@ -777,6 +797,7 @@ impl DirectConnectorManager {
             .register(
                 DirectConnectorRpcServer::new(DirectConnectorManagerRpcServer::new(
                     self.global_ctx.clone(),
+                    self.data.peer_manager.clone(),
                 )),
                 &self.data.global_ctx.get_network_name(),
             );

@@ -14,6 +14,7 @@ use crate::{
         peer_rpc::{
             ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
             RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo,
+            TrustedCredentialPubkey,
         },
     },
 };
@@ -160,6 +161,13 @@ pub trait Route {
     async fn get_peer_info_last_update_time(&self) -> std::time::Instant;
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
+
+    fn get_credential_info_by_pubkey(
+        &self,
+        _peer_pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        None
+    }
 
     async fn refresh_acl_groups(&self) {}
 

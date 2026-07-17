@@ -49,6 +49,7 @@ message AclPatch {
   optional acl.Acl acl = 1;
   repeated StringPatch tcp_whitelist = 2;
   repeated StringPatch udp_whitelist = 3;
+  optional uint64 revision = 4;
 }
 
 message ProxyNetworkPatch {
@@ -72,7 +73,13 @@ message PatchConfigRequest {
   api.instance.InstanceIdentifier instance = 2;
 }
 
-message PatchConfigResponse {}
+message PatchConfigResponse {
+  bool applied = 1;
+  uint64 acl_requested_revision = 2;
+  uint64 acl_applied_revision = 3;
+  string acl_sha256 = 4;
+  bool acl_rolled_back = 5;
+}
 
 message GetConfigRequest {
   api.instance.InstanceIdentifier instance = 1;

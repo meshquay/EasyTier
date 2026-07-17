@@ -2,7 +2,7 @@
 use std::any::Any;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 #[cfg(feature = "tun")]
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::Context;
 use cidr::{IpCidr, Ipv4Inet};
 use futures::FutureExt;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
 #[cfg(feature = "tun")]
 use tokio::{sync::oneshot, task::JoinSet};
@@ -254,9 +255,46 @@ pub struct InstanceConfigPatcher {
     socks5_server: Weak<Socks5Server>,
     peer_manager: Weak<PeerManager>,
     conn_manager: Weak<ManualConnectorManager>,
+    acl_apply_revision: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConfigPatchReceipt {
+    pub applied: bool,
+    pub acl_requested_revision: u64,
+    pub acl_applied_revision: u64,
+    pub acl_sha256: String,
+    pub acl_rolled_back: bool,
 }
 
 impl InstanceConfigPatcher {
+    fn is_acl_only_patch(patch: &crate::proto::api::config::InstanceConfigPatch) -> bool {
+        patch.hostname.is_none()
+            && patch.ipv4.is_none()
+            && patch.ipv6.is_none()
+            && patch.port_forwards.is_empty()
+            && patch.proxy_networks.is_empty()
+            && patch.routes.is_empty()
+            && patch.exit_nodes.is_empty()
+            && patch.mapped_listeners.is_empty()
+            && patch.connectors.is_empty()
+            && patch.ipv6_public_addr_provider.is_none()
+            && patch.ipv6_public_addr_auto.is_none()
+            && patch.ipv6_public_addr_prefix.is_none()
+            && patch.disable_relay_data.is_none()
+    }
+
+    fn acl_config_hash(global_ctx: &GlobalCtx) -> String {
+        let payload = format!(
+            "{:?}|{:?}|{:?}",
+            global_ctx.config.get_acl(),
+            global_ctx.config.get_tcp_whitelist(),
+            global_ctx.config.get_udp_whitelist()
+        );
+        let digest = Sha256::digest(payload.as_bytes());
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     fn parse_ipv6_public_addr_prefix_patch(
         prefix: Option<&str>,
     ) -> Result<Option<Option<cidr::Ipv6Cidr>>, anyhow::Error> {
@@ -311,13 +349,23 @@ impl InstanceConfigPatcher {
     pub async fn apply_patch(
         &self,
         patch: crate::proto::api::config::InstanceConfigPatch,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<ConfigPatchReceipt, anyhow::Error> {
         let patch_for_event = patch.clone();
         let global_ctx = weak_upgrade(&self.global_ctx)?;
         let parsed_ipv6_public_addr_prefix = Self::validate_public_ipv6_patch(&global_ctx, &patch)?;
 
+        if patch.acl.is_some() && !Self::is_acl_only_patch(&patch) {
+            return Err(anyhow::anyhow!(
+                "ACL patch must not be mixed with other config patch sections"
+            ));
+        }
+
+        let acl_receipt = self.patch_acl(patch.acl).await?;
+        if patch_for_event.acl.is_some() && !acl_receipt.applied {
+            return Ok(acl_receipt);
+        }
+
         self.patch_port_forwards(patch.port_forwards).await?;
-        self.patch_acl(patch.acl).await?;
         self.patch_proxy_networks(patch.proxy_networks).await?;
         self.patch_routes(patch.routes).await?;
         self.patch_exit_nodes(patch.exit_nodes).await?;
@@ -369,7 +417,7 @@ impl InstanceConfigPatcher {
             }
         }
 
-        Ok(())
+        Ok(acl_receipt)
     }
 
     fn trace_patchables<T: std::fmt::Debug>(
@@ -434,11 +482,33 @@ impl InstanceConfigPatcher {
     async fn patch_acl(
         &self,
         acl_patch: Option<crate::proto::api::config::AclPatch>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<ConfigPatchReceipt, anyhow::Error> {
         let Some(acl_patch) = acl_patch else {
-            return Ok(());
+            let global_ctx = weak_upgrade(&self.global_ctx)?;
+            return Ok(ConfigPatchReceipt {
+                applied: true,
+                acl_applied_revision: self.acl_apply_revision.load(Ordering::Relaxed),
+                acl_sha256: Self::acl_config_hash(&global_ctx),
+                ..Default::default()
+            });
         };
         let global_ctx = weak_upgrade(&self.global_ctx)?;
+        let current_revision = self.acl_apply_revision.load(Ordering::Relaxed);
+        let requested_revision = acl_patch.revision.unwrap_or(current_revision + 1);
+        if requested_revision <= current_revision {
+            return Ok(ConfigPatchReceipt {
+                applied: false,
+                acl_requested_revision: requested_revision,
+                acl_applied_revision: current_revision,
+                acl_sha256: Self::acl_config_hash(&global_ctx),
+                acl_rolled_back: false,
+            });
+        }
+
+        let old_acl = global_ctx.config.get_acl();
+        let old_tcp_whitelist = global_ctx.config.get_tcp_whitelist();
+        let old_udp_whitelist = global_ctx.config.get_udp_whitelist();
+
         if let Some(acl) = acl_patch.acl {
             global_ctx.config.set_acl(Some(acl));
         }
@@ -464,14 +534,45 @@ impl InstanceConfigPatcher {
             crate::proto::api::config::patch_vec(&mut current_whitelist, patches);
             global_ctx.config.set_udp_whitelist(current_whitelist);
         }
-        global_ctx
-            .get_acl_filter()
-            .reload_rules(AclRuleBuilder::build(&global_ctx)?.as_ref());
+        let built_acl = match AclRuleBuilder::build(&global_ctx) {
+            Ok(acl) => acl,
+            Err(err) => {
+                global_ctx.config.set_acl(old_acl);
+                global_ctx.config.set_tcp_whitelist(old_tcp_whitelist);
+                global_ctx.config.set_udp_whitelist(old_udp_whitelist);
+                let old_built_acl = AclRuleBuilder::build(&global_ctx)
+                    .context("failed to rebuild ACL after rollback")?;
+                global_ctx
+                    .get_acl_filter()
+                    .reload_rules(old_built_acl.as_ref());
+                tracing::warn!(
+                    ?err,
+                    requested_revision,
+                    "ACL patch rejected and rolled back"
+                );
+                return Ok(ConfigPatchReceipt {
+                    applied: false,
+                    acl_requested_revision: requested_revision,
+                    acl_applied_revision: current_revision,
+                    acl_sha256: Self::acl_config_hash(&global_ctx),
+                    acl_rolled_back: true,
+                });
+            }
+        };
+        global_ctx.get_acl_filter().reload_rules(built_acl.as_ref());
         weak_upgrade(&self.peer_manager)?
             .get_route()
             .refresh_acl_groups()
             .await;
-        Ok(())
+        self.acl_apply_revision
+            .store(requested_revision, Ordering::Relaxed);
+        Ok(ConfigPatchReceipt {
+            applied: true,
+            acl_requested_revision: requested_revision,
+            acl_applied_revision: requested_revision,
+            acl_sha256: Self::acl_config_hash(&global_ctx),
+            acl_rolled_back: false,
+        })
     }
 
     async fn patch_proxy_networks(
@@ -644,6 +745,8 @@ pub struct Instance {
 
     proxy_cidrs_monitor: Option<AbortOnDropHandle<()>>,
 
+    acl_apply_revision: Arc<AtomicU64>,
+
     global_ctx: ArcGlobalCtx,
 }
 
@@ -653,7 +756,7 @@ impl Instance {
 
         tracing::info!(
             "[INIT] instance creating. config: {}",
-            global_ctx.config.dump()
+            global_ctx.config.dump_redacted()
         );
 
         let (peer_packet_sender, peer_packet_receiver) = create_packet_recv_chan();
@@ -730,6 +833,8 @@ impl Instance {
             socks5_server,
 
             proxy_cidrs_monitor: None,
+
+            acl_apply_revision: Arc::new(AtomicU64::new(0)),
 
             global_ctx,
         }
@@ -1338,6 +1443,7 @@ impl Instance {
             socks5_server: Arc::downgrade(&self.socks5_server),
             peer_manager: Arc::downgrade(&self.peer_manager),
             conn_manager: Arc::downgrade(&self.conn_manager),
+            acl_apply_revision: self.acl_apply_revision.clone(),
         }
     }
 
@@ -1354,15 +1460,27 @@ impl Instance {
 
             async fn patch_config(
                 &self,
-                _: Self::Controller,
+                ctrl: Self::Controller,
                 request: PatchConfigRequest,
             ) -> crate::proto::rpc_types::error::Result<PatchConfigResponse> {
+                if ctrl.source_peer_id().is_some() {
+                    return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+                        "config patch RPC is local-only"
+                    )));
+                }
+
                 let Some(patch) = request.patch else {
                     return Ok(PatchConfigResponse::default());
                 };
 
-                self.patcher.apply_patch(patch).await?;
-                Ok(PatchConfigResponse::default())
+                let receipt = self.patcher.apply_patch(patch).await?;
+                Ok(PatchConfigResponse {
+                    applied: receipt.applied,
+                    acl_requested_revision: receipt.acl_requested_revision,
+                    acl_applied_revision: receipt.acl_applied_revision,
+                    acl_sha256: receipt.acl_sha256,
+                    acl_rolled_back: receipt.acl_rolled_back,
+                })
             }
 
             async fn get_config(
@@ -1371,7 +1489,8 @@ impl Instance {
                 _request: GetConfigRequest,
             ) -> crate::proto::rpc_types::error::Result<GetConfigResponse> {
                 let global_ctx = weak_upgrade(&self.global_ctx)?;
-                let config = NetworkConfig::new_from_config(&global_ctx.config)?;
+                let mut config = NetworkConfig::new_from_config(&global_ctx.config)?;
+                config.redact_secrets();
                 Ok(GetConfigResponse {
                     config: Some(config),
                 })
@@ -1635,11 +1754,51 @@ impl Drop for Instance {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use crate::{
-        common::global_ctx::tests::get_mock_global_ctx,
-        instance::instance::{InstanceConfigPatcher, InstanceRpcServerHook},
-        proto::{api::config::InstanceConfigPatch, rpc_impl::standalone::RpcServerHook},
+        common::{
+            config::{ConfigLoader, TomlConfigLoader},
+            global_ctx::tests::get_mock_global_ctx,
+        },
+        instance::instance::{Instance, InstanceConfigPatcher, InstanceRpcServerHook},
+        proto::{
+            acl::{Acl, AclV1, Action, Chain, ChainType},
+            api::config::{AclPatch, ConfigPatchAction, InstanceConfigPatch, StringPatch},
+            rpc_impl::standalone::RpcServerHook,
+        },
     };
+
+    fn a09_drop_inbound_acl() -> Acl {
+        Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "a09_inbound".to_string(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Drop as i32,
+                    ..Default::default()
+                }],
+                group: None,
+            }),
+        }
+    }
+
+    fn a09_tcp_add(value: &str) -> StringPatch {
+        StringPatch {
+            action: ConfigPatchAction::Add as i32,
+            value: value.to_string(),
+        }
+    }
+
+    fn a09_acl_patch(revision: u64, acl: Option<Acl>, tcp_whitelist: Vec<StringPatch>) -> AclPatch {
+        AclPatch {
+            acl,
+            tcp_whitelist,
+            udp_whitelist: vec![],
+            revision: Some(revision),
+        }
+    }
 
     #[tokio::test]
     async fn test_rpc_portal_whitelist() {
@@ -1804,5 +1963,167 @@ mod tests {
         };
 
         assert!(InstanceConfigPatcher::validate_public_ipv6_patch(&global_ctx, &patch).is_ok());
+    }
+
+    #[tokio::test]
+    async fn acl_patch_returns_revision_and_hash_receipt() {
+        let inst = Instance::new(TomlConfigLoader::default());
+        let patcher = inst.get_config_patcher();
+
+        let receipt = patcher
+            .patch_acl(Some(a09_acl_patch(
+                42,
+                Some(a09_drop_inbound_acl()),
+                vec![],
+            )))
+            .await
+            .unwrap();
+
+        assert!(receipt.applied);
+        assert_eq!(receipt.acl_requested_revision, 42);
+        assert_eq!(receipt.acl_applied_revision, 42);
+        assert_eq!(receipt.acl_sha256.len(), 64);
+        assert!(!receipt.acl_rolled_back);
+        assert_eq!(patcher.acl_apply_revision.load(Ordering::Relaxed), 42);
+        assert_eq!(
+            inst.get_global_ctx()
+                .config
+                .get_acl()
+                .unwrap()
+                .acl_v1
+                .unwrap()
+                .chains[0]
+                .default_action,
+            Action::Drop as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn acl_patch_rejects_stale_revision_without_mutating_config() {
+        let inst = Instance::new(TomlConfigLoader::default());
+        let patcher = inst.get_config_patcher();
+
+        let baseline = patcher
+            .patch_acl(Some(a09_acl_patch(2, Some(a09_drop_inbound_acl()), vec![])))
+            .await
+            .unwrap();
+        let baseline_hash = baseline.acl_sha256;
+
+        let stale = patcher
+            .patch_acl(Some(a09_acl_patch(1, None, vec![a09_tcp_add("443")])))
+            .await
+            .unwrap();
+
+        assert!(!stale.applied);
+        assert_eq!(stale.acl_requested_revision, 1);
+        assert_eq!(stale.acl_applied_revision, 2);
+        assert_eq!(stale.acl_sha256, baseline_hash);
+        assert!(!stale.acl_rolled_back);
+        assert_eq!(
+            inst.get_global_ctx().config.get_tcp_whitelist(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            InstanceConfigPatcher::acl_config_hash(&inst.get_global_ctx()),
+            baseline_hash
+        );
+        assert_eq!(patcher.acl_apply_revision.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn acl_patch_repeated_revision_is_idempotent() {
+        let inst = Instance::new(TomlConfigLoader::default());
+        let patcher = inst.get_config_patcher();
+
+        let first = patcher
+            .patch_acl(Some(a09_acl_patch(3, None, vec![a09_tcp_add("443")])))
+            .await
+            .unwrap();
+        let first_hash = first.acl_sha256;
+
+        let replay = patcher
+            .patch_acl(Some(a09_acl_patch(3, None, vec![a09_tcp_add("443")])))
+            .await
+            .unwrap();
+
+        assert!(first.applied);
+        assert_eq!(first.acl_applied_revision, 3);
+        assert!(!replay.applied);
+        assert_eq!(replay.acl_requested_revision, 3);
+        assert_eq!(replay.acl_applied_revision, 3);
+        assert_eq!(replay.acl_sha256, first_hash);
+        assert!(!replay.acl_rolled_back);
+        assert_eq!(
+            inst.get_global_ctx().config.get_tcp_whitelist(),
+            vec!["443".to_string()]
+        );
+        assert_eq!(patcher.acl_apply_revision.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_mixed_acl_and_config_sections() {
+        let inst = Instance::new(TomlConfigLoader::default());
+        let patcher = inst.get_config_patcher();
+        let original_hash = InstanceConfigPatcher::acl_config_hash(&inst.get_global_ctx());
+
+        let err = patcher
+            .apply_patch(InstanceConfigPatch {
+                hostname: Some("mixed-hostname".to_string()),
+                acl: Some(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![])),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("ACL patch must not be mixed with other config patch sections")
+        );
+        assert_ne!(
+            inst.get_global_ctx().config.get_hostname(),
+            "mixed-hostname"
+        );
+        assert_eq!(inst.get_global_ctx().config.get_acl(), None);
+        assert_eq!(
+            InstanceConfigPatcher::acl_config_hash(&inst.get_global_ctx()),
+            original_hash
+        );
+        assert_eq!(patcher.acl_apply_revision.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn acl_patch_returns_rollback_receipt_when_generated_acl_is_invalid() {
+        let inst = Instance::new(TomlConfigLoader::default());
+        let patcher = inst.get_config_patcher();
+
+        let original_receipt = patcher
+            .patch_acl(Some(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![])))
+            .await
+            .unwrap();
+        let original_hash = original_receipt.acl_sha256;
+
+        let receipt = patcher
+            .patch_acl(Some(a09_acl_patch(
+                2,
+                None,
+                vec![a09_tcp_add("not-a-port")],
+            )))
+            .await
+            .unwrap();
+
+        assert!(!receipt.applied);
+        assert_eq!(receipt.acl_requested_revision, 2);
+        assert_eq!(receipt.acl_applied_revision, 1);
+        assert_eq!(receipt.acl_sha256, original_hash);
+        assert!(receipt.acl_rolled_back);
+        assert_eq!(
+            inst.get_global_ctx().config.get_tcp_whitelist(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            InstanceConfigPatcher::acl_config_hash(&inst.get_global_ctx()),
+            original_hash
+        );
+        assert_eq!(patcher.acl_apply_revision.load(Ordering::Relaxed), 1);
     }
 }

@@ -1,6 +1,9 @@
 use std::{
+    io::{Error as IoError, ErrorKind},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
 
 use pnet::packet::{
@@ -9,8 +12,7 @@ use pnet::packet::{
     ipv4::Ipv4Packet,
     tcp::{TcpFlags, TcpPacket},
 };
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
-use tokio_util::io::InspectReader;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 
 use crate::tunnel::packet_def::{PacketType, PeerManagerHeader};
 use crate::{
@@ -26,6 +28,37 @@ pub struct ProxyAclHandler {
     pub acl_filter: Arc<AclFilter>,
     pub packet_info: PacketInfo,
     pub chain_type: ChainType,
+}
+
+struct AclCheckedReader<'a, R> {
+    inner: R,
+    acl_handler: &'a ProxyAclHandler,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for AclCheckedReader<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before_len = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled();
+                if filled.len() > before_len
+                    && let Err(err) = self.acl_handler.handle_packet(&filled[before_len..])
+                {
+                    return Poll::Ready(Err(IoError::new(
+                        ErrorKind::PermissionDenied,
+                        err.to_string(),
+                    )));
+                }
+
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
 }
 
 impl ProxyAclHandler {
@@ -55,9 +88,10 @@ impl ProxyAclHandler {
         mut dst: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
         let (src_reader, src_writer) = tokio::io::split(src);
-        let src_reader = InspectReader::new(src_reader, |buf| {
-            let _ = self.handle_packet(buf);
-        });
+        let src_reader = AclCheckedReader {
+            inner: src_reader,
+            acl_handler: self,
+        };
         let mut src = tokio::io::join(src_reader, src_writer);
 
         copy_bidirectional(&mut src, &mut dst).await?;
@@ -149,5 +183,87 @@ impl<C: NatDstConnector, T: TcpProxyForWrappedSrcTrait<Connector = C>> NicPacket
         hdr.to_peer_id = self.get_tcp_proxy().get_my_peer_id().into();
         Self::mark_src_modified(hdr);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Cursor, ErrorKind},
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+    };
+
+    use tokio::io::AsyncReadExt;
+
+    use crate::{
+        common::acl_processor::PacketInfo,
+        proto::acl::{Acl, AclV1, Action, Chain, ChainType, Protocol},
+    };
+
+    use super::{AclCheckedReader, AclFilter, ProxyAclHandler};
+
+    fn acl_with_default(chain_type: ChainType, action: Action) -> Acl {
+        Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "stream_acl".to_string(),
+                    chain_type: chain_type as i32,
+                    enabled: true,
+                    default_action: action as i32,
+                    ..Default::default()
+                }],
+                group: None,
+            }),
+        }
+    }
+
+    fn proxy_acl_handler(default_action: Action) -> ProxyAclHandler {
+        let acl_filter = Arc::new(AclFilter::new());
+        acl_filter.reload_rules(Some(&acl_with_default(ChainType::Inbound, default_action)));
+
+        ProxyAclHandler {
+            acl_filter,
+            packet_info: PacketInfo {
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 2)),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+                src_port: Some(44444),
+                dst_port: Some(443),
+                protocol: Protocol::Tcp,
+                packet_size: 0,
+                src_groups: Arc::new(Vec::new()),
+                dst_groups: Arc::new(Vec::new()),
+            },
+            chain_type: ChainType::Inbound,
+        }
+    }
+
+    #[tokio::test]
+    async fn acl_checked_reader_returns_permission_denied_when_stream_chunk_is_denied() {
+        let handler = proxy_acl_handler(Action::Drop);
+        let mut reader = AclCheckedReader {
+            inner: Cursor::new(b"blocked".as_slice()),
+            acl_handler: &handler,
+        };
+        let mut buf = [0u8; 16];
+
+        let err = reader.read(&mut buf).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn acl_checked_reader_allows_stream_chunk_when_acl_allows() {
+        let handler = proxy_acl_handler(Action::Allow);
+        let mut reader = AclCheckedReader {
+            inner: Cursor::new(b"allowed".as_slice()),
+            acl_handler: &handler,
+        };
+        let mut buf = [0u8; 16];
+
+        let bytes_read = reader.read(&mut buf).await.unwrap();
+
+        assert_eq!(bytes_read, b"allowed".len());
+        assert_eq!(&buf[..bytes_read], b"allowed");
     }
 }

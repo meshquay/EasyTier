@@ -170,9 +170,15 @@ impl TcpHolePunchRpc for TcpHolePunchServer {
     #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
     async fn exchange_mapped_addr(
         &self,
-        _ctrl: Self::Controller,
+        ctrl: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        if let Some(from_peer) = ctrl.source_peer_id()
+            && !self.peer_mgr.check_direct_tcp_entitlement(from_peer).await
+        {
+            return Err(anyhow::anyhow!("direct TCP entitlement denied").into());
+        }
+
         let my_tcp_nat_type = NatType::try_from(
             self.peer_mgr
                 .get_global_ctx()
@@ -261,6 +267,17 @@ impl TcpHolePunchConnectorData {
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> Result<(), Error> {
+        if !self
+            .peer_mgr
+            .check_direct_tcp_entitlement(dst_peer_id)
+            .await
+        {
+            return Err(anyhow::anyhow!(
+                "peer {} is not entitled for direct TCP",
+                dst_peer_id
+            ));
+        }
+
         let global_ctx = self.peer_mgr.get_global_ctx();
         let my_tcp_nat_type = NatType::try_from(
             global_ctx
@@ -462,6 +479,11 @@ impl PeerTaskLauncher for TcpHolePunchPeerTaskLauncher {
             }
 
             let peer_id: PeerId = route.peer_id;
+            if !data.peer_mgr.check_direct_tcp_entitlement(peer_id).await {
+                tracing::debug!(peer_id, "tcp hole punch task collect skip unentitled");
+                continue;
+            }
+
             if peer_id == my_peer_id {
                 tracing::trace!(peer_id, "tcp hole punch task collect skip self");
                 continue;

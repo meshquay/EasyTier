@@ -221,6 +221,20 @@ impl CredentialManager {
             .any(|entry| entry.pubkey == encoded && entry.is_active_at(now))
     }
 
+    pub fn get_trusted_credential_by_pubkey(
+        &self,
+        pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        let now = current_unix_timestamp();
+        let encoded = BASE64_STANDARD.encode(pubkey);
+        self.credentials
+            .lock()
+            .unwrap()
+            .values()
+            .find(|entry| entry.pubkey == encoded && entry.is_active_at(now))
+            .and_then(|entry| entry.to_trusted_credential())
+    }
+
     pub fn list_credentials(&self) -> Vec<crate::proto::api::instance::CredentialInfo> {
         let now = current_unix_timestamp();
 
@@ -294,6 +308,9 @@ mod tests {
         let private = StaticSecret::from(privkey_bytes);
         let pubkey_bytes = PublicKey::from(&private).as_bytes().to_vec();
         assert!(mgr.is_pubkey_trusted(&pubkey_bytes));
+
+        let trusted_by_pubkey = mgr.get_trusted_credential_by_pubkey(&pubkey_bytes).unwrap();
+        assert_eq!(trusted_by_pubkey.groups, vec!["guest".to_string()]);
 
         let trusted = mgr.get_trusted_pubkeys("sec");
         assert_eq!(trusted.len(), 1);

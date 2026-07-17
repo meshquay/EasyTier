@@ -78,6 +78,21 @@ impl PeerManagerRpcService {
 
         peer_infos
     }
+
+    fn reject_remote_authority_rpc(
+        ctrl: &BaseController,
+        peer_manager: &PeerManager,
+    ) -> Result<(), rpc_types::error::Error> {
+        if let Some(from_peer) = ctrl.source_peer_id()
+            && from_peer != peer_manager.my_peer_id()
+        {
+            return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+                "credential authority RPC is local-only"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -222,10 +237,11 @@ impl CredentialManageRpc for PeerManagerRpcService {
 
     async fn generate_credential(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: GenerateCredentialRequest,
     ) -> Result<GenerateCredentialResponse, rpc_types::error::Error> {
         let pm = weak_upgrade(&self.peer_manager)?;
+        Self::reject_remote_authority_rpc(&ctrl, &pm)?;
         let global_ctx = pm.get_global_ctx();
 
         if global_ctx.get_network_identity().network_secret.is_none() {
@@ -263,10 +279,11 @@ impl CredentialManageRpc for PeerManagerRpcService {
 
     async fn revoke_credential(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: RevokeCredentialRequest,
     ) -> Result<RevokeCredentialResponse, rpc_types::error::Error> {
         let pm = weak_upgrade(&self.peer_manager)?;
+        Self::reject_remote_authority_rpc(&ctrl, &pm)?;
         let global_ctx = pm.get_global_ctx();
         if global_ctx.get_network_identity().network_secret.is_none() {
             return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
@@ -287,10 +304,11 @@ impl CredentialManageRpc for PeerManagerRpcService {
 
     async fn list_credentials(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         _request: ListCredentialsRequest,
     ) -> Result<ListCredentialsResponse, rpc_types::error::Error> {
         let pm = weak_upgrade(&self.peer_manager)?;
+        Self::reject_remote_authority_rpc(&ctrl, &pm)?;
         let global_ctx = pm.get_global_ctx();
 
         Ok(ListCredentialsResponse {

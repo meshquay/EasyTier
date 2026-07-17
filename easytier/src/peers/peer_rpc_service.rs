@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use crate::{
     common::global_ctx::ArcGlobalCtx,
@@ -11,6 +11,8 @@ use crate::{
     },
     tunnel::udp,
 };
+
+use super::peer_manager::PeerManager;
 
 fn remove_easytier_managed_ipv6s(ret: &mut GetIpListResponse, global_ctx: &ArcGlobalCtx) {
     ret.interface_ipv6s.retain(|ip| {
@@ -32,6 +34,7 @@ fn remove_easytier_managed_ipv6s(ret: &mut GetIpListResponse, global_ctx: &ArcGl
 pub struct DirectConnectorManagerRpcServer {
     // TODO: this only cache for one src peer, should make it global
     global_ctx: ArcGlobalCtx,
+    peer_manager: Option<Arc<PeerManager>>,
 }
 
 #[async_trait::async_trait]
@@ -40,9 +43,15 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
 
     async fn get_ip_list(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         _: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
+        if let (Some(peer_manager), Some(from_peer)) = (&self.peer_manager, ctrl.source_peer_id())
+            && !peer_manager.check_direct_tcp_entitlement(from_peer).await
+        {
+            return Err(anyhow::anyhow!("direct TCP entitlement denied").into());
+        }
+
         let mut ret = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
         ret.listeners = self
             .global_ctx
@@ -64,9 +73,15 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
 
     async fn send_udp_hole_punch_packet(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         req: SendUdpHolePunchPacketRequest,
     ) -> rpc_types::error::Result<Void> {
+        if let (Some(peer_manager), Some(from_peer)) = (&self.peer_manager, ctrl.source_peer_id())
+            && !peer_manager.check_direct_tcp_entitlement(from_peer).await
+        {
+            return Err(anyhow::anyhow!("direct UDP hole punch entitlement denied").into());
+        }
+
         let listener_port = req.listener_port as u16;
         let connector_addr: SocketAddr = req
             .connector_addr
@@ -92,8 +107,18 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
 }
 
 impl DirectConnectorManagerRpcServer {
-    pub fn new(global_ctx: ArcGlobalCtx) -> Self {
-        Self { global_ctx }
+    pub fn new(global_ctx: ArcGlobalCtx, peer_manager: Arc<PeerManager>) -> Self {
+        Self {
+            global_ctx,
+            peer_manager: Some(peer_manager),
+        }
+    }
+
+    pub fn new_without_entitlement(global_ctx: ArcGlobalCtx) -> Self {
+        Self {
+            global_ctx,
+            peer_manager: None,
+        }
     }
 }
 

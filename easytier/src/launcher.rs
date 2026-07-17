@@ -190,7 +190,7 @@ impl EasyTierLauncher {
             Ok(cfg) => cfg,
         };
 
-        self.running_cfg = cfg.dump();
+        self.running_cfg = cfg.dump_redacted();
 
         let stop_flag = self.stop_flag.clone();
 
@@ -490,6 +490,13 @@ pub type NetworkingMethod = crate::proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = crate::proto::api::manage::NetworkConfig;
 
 impl NetworkConfig {
+    pub fn redact_secrets(&mut self) {
+        self.network_secret = None;
+        if let Some(secure_mode) = self.secure_mode.as_mut() {
+            secure_mode.local_private_key = None;
+        }
+    }
+
     pub fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
         let cfg = TomlConfigLoader::default();
         cfg.set_id(

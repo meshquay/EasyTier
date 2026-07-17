@@ -24,6 +24,11 @@ use rstest::rstest;
 const PUBLIC_SERVER_NETWORK_NAME: &str = "__public_server__";
 const PUBLIC_SERVER_SHARED_SECRET: &str = "public-server-shared-secret";
 const NEED_P2P_ADMIN_NETWORK_NAME: &str = "need_p2p_credential_test_network";
+const DIRECT_TCP_ENTITLEMENT_GROUP: &str = "easytier:direct-tcp";
+
+fn direct_tcp_groups() -> Vec<String> {
+    vec![DIRECT_TCP_ENTITLEMENT_GROUP.to_string()]
+}
 
 /// Prepare network namespaces for credential tests
 /// Topology:
@@ -131,7 +136,12 @@ async fn create_credential_config(
     let (_cred_id, cred_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        .generate_credential(
+            direct_tcp_groups(),
+            false,
+            vec![],
+            Duration::from_secs(3600),
+        );
 
     build_credential_config(
         admin_inst
@@ -425,7 +435,7 @@ async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
         .get_global_ctx()
         .get_credential_manager()
         .generate_credential_with_options(
-            vec![],
+            direct_tcp_groups(),
             false,
             vec!["10.1.0.0/24".to_string()],
             Duration::from_secs(3600),
@@ -436,7 +446,7 @@ async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
         .get_global_ctx()
         .get_credential_manager()
         .generate_credential_with_options(
-            vec![],
+            direct_tcp_groups(),
             false,
             vec![],
             Duration::from_secs(3600),
@@ -554,10 +564,28 @@ fn create_generated_credential_config(
     ipv4: &str,
     ipv6: &str,
 ) -> (TomlConfigLoader, String) {
+    create_generated_credential_config_with_groups(
+        admin_inst,
+        direct_tcp_groups(),
+        inst_name,
+        ns,
+        ipv4,
+        ipv6,
+    )
+}
+
+fn create_generated_credential_config_with_groups(
+    admin_inst: &Instance,
+    groups: Vec<String>,
+    inst_name: &str,
+    ns: Option<&str>,
+    ipv4: &str,
+    ipv6: &str,
+) -> (TomlConfigLoader, String) {
     let (cred_id, cred_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        .generate_credential(groups, false, vec![], Duration::from_secs(3600));
     let config = build_credential_config(
         admin_inst
             .get_global_ctx()
@@ -572,6 +600,27 @@ fn create_generated_credential_config(
     );
 
     (config, cred_id)
+}
+
+async fn assert_direct_tcp_credential_rejected_stably(
+    admin_inst: &Instance,
+    credential_peer_id: u32,
+    credential_ip: &str,
+    label: &str,
+) {
+    for _ in 0..5 {
+        let routes = admin_inst.get_peer_manager().list_routes().await;
+        assert!(
+            !routes.iter().any(|r| r.peer_id == credential_peer_id),
+            "{label} should not appear in admin routes: {:?}",
+            routes.iter().map(|r| r.peer_id).collect::<Vec<_>>()
+        );
+        assert!(
+            !ping_test("ns_adm", credential_ip, None).await,
+            "admin should not reach {label} over denied direct TCP"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn wait_ping_reachability(src_ns: &str, dst_ip: &str, reachable: bool, timeout: Duration) {
@@ -809,6 +858,129 @@ async fn credential_basic_connectivity() {
     drop_insts(vec![admin_inst, cred_inst]).await;
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_requires_entitlement_group() {
+    prepare_credential_network();
+
+    let admin_config = create_admin_config("admin", Some("ns_adm"), "10.144.144.1", "fd00::1/64");
+    let mut admin_inst = Instance::new(admin_config);
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_entitled_tcp",
+        Some("ns_c1"),
+        "10.144.144.2",
+        "fd00::2/64",
+    );
+    let mut cred_inst = Instance::new(cred_config);
+    cred_inst.run().await.unwrap();
+
+    cred_inst
+        .get_conn_manager()
+        .add_connector(TcpTunnelConnector::new(
+            "tcp://10.1.1.1:11010".parse().unwrap(),
+        ));
+
+    let cred_peer_id = cred_inst.peer_id();
+    wait_for_condition(
+        || async {
+            admin_inst
+                .get_peer_manager()
+                .list_routes()
+                .await
+                .iter()
+                .any(|r| r.peer_id == cred_peer_id)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_ping_reachability("ns_adm", "10.144.144.2", true, Duration::from_secs(10)).await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_denies_credential_without_entitlement_group() {
+    prepare_credential_network();
+
+    let admin_config = create_admin_config("admin", Some("ns_adm"), "10.144.144.1", "fd00::1/64");
+    let mut admin_inst = Instance::new(admin_config);
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config_with_groups(
+        &admin_inst,
+        vec!["ordinary".to_string()],
+        "cred_unentitled_tcp",
+        Some("ns_c1"),
+        "10.144.144.2",
+        "fd00::2/64",
+    );
+    let mut cred_inst = Instance::new(cred_config);
+    cred_inst.run().await.unwrap();
+
+    cred_inst
+        .get_conn_manager()
+        .add_connector(TcpTunnelConnector::new(
+            "tcp://10.1.1.1:11010".parse().unwrap(),
+        ));
+
+    assert_direct_tcp_credential_rejected_stably(
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "unentitled credential",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_denies_revoked_credential_before_first_connection() {
+    prepare_credential_network();
+
+    let admin_config = create_admin_config("admin", Some("ns_adm"), "10.144.144.1", "fd00::1/64");
+    let mut admin_inst = Instance::new(admin_config);
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_revoked_tcp",
+        Some("ns_c1"),
+        "10.144.144.2",
+        "fd00::2/64",
+    );
+    assert!(
+        admin_inst
+            .get_global_ctx()
+            .get_credential_manager()
+            .revoke_credential(&cred_id),
+        "credential should be revoked before the first TCP connection"
+    );
+
+    let mut cred_inst = Instance::new(cred_config);
+    cred_inst.run().await.unwrap();
+    cred_inst
+        .get_conn_manager()
+        .add_connector(TcpTunnelConnector::new(
+            "tcp://10.1.1.1:11010".parse().unwrap(),
+        ));
+
+    assert_direct_tcp_credential_rejected_stably(
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "revoked credential",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
 /// Test 5-6: Credential relay capability with allow_relay parameter
 /// Topology: Admin ← Credential_A, Admin ← Credential_B, Admin ← Credential_C(listener, allow_relay)
 /// Verifies routing behavior based on allow_relay flag:
@@ -840,17 +1012,32 @@ async fn credential_relay_capability(#[case] allow_relay: bool) {
     let (_cred_a_id, cred_a_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        .generate_credential(
+            direct_tcp_groups(),
+            false,
+            vec![],
+            Duration::from_secs(3600),
+        );
 
     let (_cred_b_id, cred_b_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        .generate_credential(
+            direct_tcp_groups(),
+            false,
+            vec![],
+            Duration::from_secs(3600),
+        );
 
     let (_cred_c_id, cred_c_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], allow_relay, vec![], Duration::from_secs(3600));
+        .generate_credential(
+            direct_tcp_groups(),
+            allow_relay,
+            vec![],
+            Duration::from_secs(3600),
+        );
 
     // Create credential A on ns_c1
     let cred_a_config = {
@@ -1184,7 +1371,12 @@ async fn credential_revocation_propagates() {
     let (cred_id, cred_secret) = admin_inst
         .get_global_ctx()
         .get_credential_manager()
-        .generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        .generate_credential(
+            direct_tcp_groups(),
+            false,
+            vec![],
+            Duration::from_secs(3600),
+        );
 
     // Create credential node
     let cred_config = {
@@ -1303,7 +1495,7 @@ async fn credential_non_reusable_allows_only_one_peer() {
         .get_global_ctx()
         .get_credential_manager()
         .generate_credential_with_options(
-            vec![],
+            direct_tcp_groups(),
             false,
             vec![],
             Duration::from_secs(3600),
@@ -1834,7 +2026,7 @@ async fn credential_non_reusable_across_two_admins_allows_only_one_peer() {
         .get_global_ctx()
         .get_credential_manager()
         .generate_credential_with_options(
-            vec![],
+            direct_tcp_groups(),
             false,
             vec![],
             Duration::from_secs(3600),

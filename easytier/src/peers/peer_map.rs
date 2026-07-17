@@ -17,7 +17,7 @@ use crate::{
     },
     proto::{
         api::instance::{self, PeerConnInfo},
-        peer_rpc::{PeerIdentityType, RoutePeerInfo},
+        peer_rpc::{PeerIdentityType, RoutePeerInfo, TrustedCredentialPubkey},
     },
     tunnel::{TunnelError, packet_def::ZCPacket},
 };
@@ -242,6 +242,18 @@ impl PeerMap {
     pub async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
         for route in self.routes.read().await.iter() {
             if let Some(info) = route.get_peer_info(peer_id).await {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    pub async fn get_credential_info_by_pubkey(
+        &self,
+        peer_pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        for route in self.routes.read().await.iter() {
+            if let Some(info) = route.get_credential_info_by_pubkey(peer_pubkey) {
                 return Some(info);
             }
         }

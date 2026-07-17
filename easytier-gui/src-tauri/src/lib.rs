@@ -101,7 +101,7 @@ fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), Strin
 #[tauri::command]
 fn parse_network_config(cfg: NetworkConfig) -> Result<String, String> {
     let toml = cfg.gen_config().map_err(|e| e.to_string())?;
-    Ok(toml.dump())
+    Ok(toml.dump_redacted())
 }
 
 #[tauri::command]
