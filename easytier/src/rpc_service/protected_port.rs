@@ -32,12 +32,15 @@ pub fn clear_protected_tcp_ports_for_test() {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
+
     use super::{
         clear_protected_tcp_ports_for_test, is_protected_tcp_port, register_protected_tcp_port,
         unregister_protected_tcp_port,
     };
 
     #[test]
+    #[serial(protected_tcp_ports)]
     fn protected_tcp_port_registry_is_ref_counted() {
         clear_protected_tcp_ports_for_test();
 
@@ -53,6 +56,7 @@ mod tests {
     }
 
     #[test]
+    #[serial(protected_tcp_ports)]
     fn unregistering_unknown_port_is_a_noop() {
         clear_protected_tcp_ports_for_test();
         unregister_protected_tcp_port(15888);
