@@ -329,6 +329,29 @@ impl RestfulServer {
     }
 }
 
+/// Middleware that validates X-Internal-Auth for token-authenticated routes.
+async fn internal_auth_middleware(
+    expected_token: String,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let auth_header = req
+        .headers()
+        .get("X-Internal-Auth")
+        .and_then(|v| v.to_str().ok());
+
+    match auth_header {
+        Some(token) if token == expected_token => next.run(req).await,
+        _ => Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"error":"unauthorized: invalid or missing X-Internal-Auth header"}"#,
+            ))
+            .unwrap(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GenerateConfigRequest, RestfulServer};
@@ -354,28 +377,5 @@ mod tests {
             .expect("config generation should return TOML");
         assert!(!toml.contains("super-secret-network-value"));
         assert!(toml.contains("<redacted>"));
-    }
-}
-
-/// Middleware that validates X-Internal-Auth for token-authenticated routes.
-async fn internal_auth_middleware(
-    expected_token: String,
-    req: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let auth_header = req
-        .headers()
-        .get("X-Internal-Auth")
-        .and_then(|v| v.to_str().ok());
-
-    match auth_header {
-        Some(token) if token == expected_token => next.run(req).await,
-        _ => Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(
-                r#"{"error":"unauthorized: invalid or missing X-Internal-Auth header"}"#,
-            ))
-            .unwrap(),
     }
 }

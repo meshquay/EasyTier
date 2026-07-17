@@ -5306,6 +5306,83 @@ mod tests {
         assert!(guard.get(&forwarded_peer_id).is_none());
     }
 
+    #[tokio::test]
+    async fn sync_route_info_credential_sender_filters_proxy_cidrs_by_credential_scope() {
+        let peer_mgr = create_mock_pmgr().await;
+        let route = create_mock_route(peer_mgr.clone()).await;
+        let from_peer_id: PeerId = 10011;
+        let credential_pubkey = vec![4u8; 32];
+
+        let identity_type = DashMap::new();
+        identity_type.insert(from_peer_id, PeerIdentityType::Credential);
+        let peer_public_key = DashMap::new();
+        peer_public_key.insert(from_peer_id, credential_pubkey.clone());
+        *route.service_impl.interface.lock().await = Some(Box::new(AuthOnlyInterface {
+            my_peer_id: peer_mgr.my_peer_id(),
+            identity_type,
+            peer_public_key,
+        }));
+        route
+            .service_impl
+            .synced_route_info
+            .trusted_credential_pubkeys
+            .insert(
+                credential_pubkey.clone(),
+                TrustedCredentialPubkey {
+                    pubkey: credential_pubkey,
+                    expiry_unix: i64::MAX,
+                    allowed_proxy_cidrs: vec![
+                        "10.10.0.0/16".to_string(),
+                        "2001:db8::/32".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            );
+
+        let mut sender_info = RoutePeerInfo::new();
+        sender_info.peer_id = from_peer_id;
+        sender_info.version = 1;
+        sender_info.proxy_cidrs = vec![
+            "10.10.0.0/16".to_string(),
+            "10.10.1.0/24".to_string(),
+            "10.10.1.1/32".to_string(),
+            "10.9.0.0/16".to_string(),
+            "10.0.0.0/8".to_string(),
+            "2001:db8:1::/64".to_string(),
+            "2001:db9::/48".to_string(),
+            "not-a-cidr".to_string(),
+        ];
+
+        let mut raw_info = DynamicMessage::new(RoutePeerInfo::default().descriptor());
+        raw_info.transcode_from(&sender_info).unwrap();
+
+        route
+            .session_mgr
+            .do_sync_route_info(
+                from_peer_id,
+                1,
+                true,
+                Some(vec![sender_info]),
+                Some(vec![raw_info]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let guard = route.service_impl.synced_route_info.peer_infos.read();
+        let stored = guard.get(&from_peer_id).unwrap();
+        assert_eq!(
+            stored.proxy_cidrs,
+            vec![
+                "10.10.0.0/16".to_string(),
+                "10.10.1.0/24".to_string(),
+                "10.10.1.1/32".to_string(),
+                "2001:db8:1::/64".to_string(),
+            ]
+        );
+    }
+
     // shared node doesn't have hmac.
     #[tokio::test]
     async fn sync_route_info_shared_sender_cannot_publish_trusted_credentials() {
