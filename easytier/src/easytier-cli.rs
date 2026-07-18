@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     future::Future,
+    io::Read,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     pin::Pin,
@@ -35,7 +36,7 @@ use easytier::{
     },
     peers,
     proto::{
-        acl::AclStats,
+        acl::{Acl, AclStats, AclV1, Action, Chain, ChainType, Protocol, Rule},
         api::{
             config::{
                 AclPatch, ConfigPatchAction, ConfigRpc, ConfigRpcClientFactory,
@@ -292,6 +293,69 @@ struct AclArgs {
 enum AclSubCommand {
     /// Show ACL rule hit statistics
     Stats,
+    /// Apply one strict Giga Portal Canary TCP exposure ACL from stdin
+    ApplyCanary,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryAclArtifact {
+    schema_version: u16,
+    revision: u64,
+    network_id: uuid::Uuid,
+    gateway_node_id: uuid::Uuid,
+    source_device_id: uuid::Uuid,
+    source_group: String,
+    listener_ipv4: std::net::Ipv4Addr,
+    listener_port: u16,
+}
+
+fn compile_canary_acl(artifact: &CanaryAclArtifact) -> Result<Acl, Error> {
+    if artifact.schema_version != 1
+        || artifact.revision == 0
+        || artifact.network_id.is_nil()
+        || artifact.gateway_node_id.is_nil()
+        || artifact.source_device_id.is_nil()
+        || artifact.listener_port == 0
+        || artifact.listener_ipv4.is_unspecified()
+        || artifact.listener_ipv4.is_loopback()
+        || artifact.listener_ipv4.is_multicast()
+        || artifact.listener_ipv4.is_broadcast()
+        || artifact.listener_ipv4.is_link_local()
+        || !artifact.source_group.starts_with("giga:v2:")
+        || artifact.source_group.len() > 200
+        || !artifact.source_group.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b':' | b'-')
+        })
+    {
+        anyhow::bail!("invalid Giga Portal Canary ACL artifact");
+    }
+
+    Ok(Acl {
+        acl_v1: Some(AclV1 {
+            chains: vec![Chain {
+                name: "giga_v2_canary_inbound".to_string(),
+                chain_type: ChainType::Inbound as i32,
+                description: "Giga Portal Canary scoped TCP exposure".to_string(),
+                enabled: true,
+                rules: vec![Rule {
+                    name: "giga_v2_canary_scoped_tcp".to_string(),
+                    description: "Allow one scoped Device credential group".to_string(),
+                    priority: u16::MAX.into(),
+                    enabled: true,
+                    protocol: Protocol::Tcp as i32,
+                    ports: vec![artifact.listener_port.to_string()],
+                    destination_ips: vec![format!("{}/32", artifact.listener_ipv4)],
+                    action: Action::Allow as i32,
+                    stateful: true,
+                    source_groups: vec![artifact.source_group.clone()],
+                    ..Default::default()
+                }],
+                default_action: Action::Drop as i32,
+            }],
+            group: None,
+        }),
+    })
 }
 
 #[derive(Args, Debug)]
@@ -551,6 +615,70 @@ fn is_missing_web_client_service(error: &RpcError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn canary_acl_artifact() -> CanaryAclArtifact {
+        CanaryAclArtifact {
+            schema_version: 1,
+            revision: 7,
+            network_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            gateway_node_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            source_device_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            source_group: "giga:v2:network:device:credential".to_string(),
+            listener_ipv4: "10.93.0.3".parse().unwrap(),
+            listener_port: 17890,
+        }
+    }
+
+    #[test]
+    fn canary_acl_compiles_one_scoped_tcp_rule_with_default_drop() {
+        let artifact = canary_acl_artifact();
+        let acl = compile_canary_acl(&artifact).expect("strict artifact");
+        let acl_v1 = acl.acl_v1.expect("v1");
+        assert_eq!(acl_v1.chains.len(), 1);
+        let chain = &acl_v1.chains[0];
+        assert_eq!(chain.chain_type, ChainType::Inbound as i32);
+        assert_eq!(chain.default_action, Action::Drop as i32);
+        assert_eq!(chain.rules.len(), 1);
+        let rule = &chain.rules[0];
+        assert_eq!(rule.protocol, Protocol::Tcp as i32);
+        assert_eq!(rule.ports, [artifact.listener_port.to_string()]);
+        assert_eq!(
+            rule.destination_ips,
+            [format!("{}/32", artifact.listener_ipv4)]
+        );
+        assert_eq!(rule.source_groups, [artifact.source_group]);
+        assert_eq!(rule.action, Action::Allow as i32);
+        assert!(rule.stateful);
+    }
+
+    #[test]
+    fn canary_acl_rejects_unscoped_group_loopback_and_zero_revision() {
+        let mut artifact = canary_acl_artifact();
+        artifact.source_group = "easytier:direct-tcp".to_string();
+        assert!(compile_canary_acl(&artifact).is_err());
+        artifact = canary_acl_artifact();
+        artifact.listener_ipv4 = std::net::Ipv4Addr::LOCALHOST;
+        assert!(compile_canary_acl(&artifact).is_err());
+        artifact = canary_acl_artifact();
+        artifact.revision = 0;
+        assert!(compile_canary_acl(&artifact).is_err());
+    }
+
+    #[test]
+    fn canary_acl_json_rejects_unknown_fields() {
+        let input = serde_json::json!({
+            "schemaVersion": 1,
+            "revision": 1,
+            "networkId": "00000000-0000-4000-8000-000000000001",
+            "gatewayNodeId": "00000000-0000-4000-8000-000000000002",
+            "sourceDeviceId": "00000000-0000-4000-8000-000000000003",
+            "sourceGroup": "giga:v2:network:device:credential",
+            "listenerIpv4": "10.93.0.3",
+            "listenerPort": 17890,
+            "networkSecret": "forbidden"
+        });
+        assert!(serde_json::from_value::<CanaryAclArtifact>(input).is_err());
+    }
 
     #[test]
     fn missing_web_client_service_matches_raw_service_name() {
@@ -1870,6 +1998,45 @@ impl<'a> CommandHandler<'a> {
         })
     }
 
+    async fn handle_acl_apply_canary(&self) -> Result<(), Error> {
+        if !self.has_explicit_instance_selector() {
+            anyhow::bail!("Giga Portal Canary ACL apply requires one explicit instance selector");
+        }
+        if !matches!(self.output_format, OutputFormat::Json) {
+            anyhow::bail!("Giga Portal Canary ACL apply requires --output json");
+        }
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut input)?;
+        if input.is_empty() || input.len() > 64 * 1024 {
+            anyhow::bail!("Giga Portal Canary ACL artifact exceeds the input limit");
+        }
+        let artifact: CanaryAclArtifact = serde_json::from_slice(&input)
+            .context("invalid Giga Portal Canary ACL artifact JSON")?;
+        let acl = compile_canary_acl(&artifact)?;
+        let response = self
+            .get_config_client()
+            .await?
+            .patch_config(
+                BaseController::default(),
+                PatchConfigRequest {
+                    instance: Some(self.instance_selector.clone()),
+                    patch: Some(InstanceConfigPatch {
+                        acl: Some(AclPatch {
+                            acl: Some(acl),
+                            revision: Some(artifact.revision),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await?;
+        println!("{}", serde_json::to_string(&response)?);
+        Ok(())
+    }
+
     async fn handle_mapped_listener_list(&self) -> Result<(), Error> {
         let results = self
             .collect_instance_results(|handler| Box::pin(handler.fetch_mapped_listener_list()))
@@ -3100,6 +3267,9 @@ async fn main() -> Result<(), Error> {
             )?;
         }
         SubCommand::Acl(acl_args) => match &acl_args.sub_command {
+            Some(AclSubCommand::ApplyCanary) => {
+                handler.handle_acl_apply_canary().await?;
+            }
             Some(AclSubCommand::Stats) | None => {
                 handler.handle_acl_stats().await?;
             }
