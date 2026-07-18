@@ -260,14 +260,15 @@ impl CredentialManageRpc for PeerManagerRpcService {
 
         let (id, secret) = global_ctx
             .get_credential_manager()
-            .generate_credential_with_options(
+            .try_generate_credential_with_options(
                 request.groups,
                 request.allow_relay,
                 request.allowed_proxy_cidrs,
                 ttl,
                 request.credential_id,
                 request.reusable.unwrap_or(true),
-            );
+            )
+            .map_err(|error| rpc_types::error::Error::ExecutionError(anyhow::Error::new(error)))?;
 
         global_ctx.issue_event(crate::common::global_ctx::GlobalCtxEvent::CredentialChanged);
 
@@ -293,7 +294,8 @@ impl CredentialManageRpc for PeerManagerRpcService {
 
         let success = global_ctx
             .get_credential_manager()
-            .revoke_credential(&request.credential_id);
+            .try_revoke_credential(&request.credential_id)
+            .map_err(|error| rpc_types::error::Error::ExecutionError(anyhow::Error::new(error)))?;
 
         if success {
             global_ctx.issue_event(crate::common::global_ctx::GlobalCtxEvent::CredentialChanged);

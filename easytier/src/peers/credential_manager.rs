@@ -1,6 +1,8 @@
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,6 +18,14 @@ fn default_true() -> bool {
     true
 }
 
+const CREDENTIAL_FILE_VERSION: u32 = 1;
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CREDENTIALS: usize = 4096;
+const MAX_CREDENTIAL_ID_BYTES: usize = 256;
+const MAX_GROUPS_PER_CREDENTIAL: usize = 64;
+const MAX_GROUP_BYTES: usize = 256;
+const MAX_ALLOWED_PROXY_CIDRS: usize = 256;
+
 fn current_unix_timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -23,10 +33,25 @@ fn current_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CredentialEntry {
     pubkey: String,
+    secret: String,
+    groups: Vec<String>,
+    allow_relay: bool,
+    allowed_proxy_cidrs: Vec<String>,
+    reusable: bool,
+    expiry_unix: i64,
+    created_at_unix: i64,
     #[serde(default)]
+    revoked_at_unix: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyCredentialEntry {
+    pubkey: String,
     secret: String,
     groups: Vec<String>,
     allow_relay: bool,
@@ -37,9 +62,25 @@ struct CredentialEntry {
     created_at_unix: i64,
 }
 
+impl From<LegacyCredentialEntry> for CredentialEntry {
+    fn from(entry: LegacyCredentialEntry) -> Self {
+        Self {
+            pubkey: entry.pubkey,
+            secret: entry.secret,
+            groups: entry.groups,
+            allow_relay: entry.allow_relay,
+            allowed_proxy_cidrs: entry.allowed_proxy_cidrs,
+            reusable: entry.reusable,
+            expiry_unix: entry.expiry_unix,
+            created_at_unix: entry.created_at_unix,
+            revoked_at_unix: None,
+        }
+    }
+}
+
 impl CredentialEntry {
     fn is_active_at(&self, now: i64) -> bool {
-        self.expiry_unix > now
+        self.revoked_at_unix.is_none() && self.expiry_unix > now
     }
 
     fn to_trusted_credential(&self) -> Option<TrustedCredentialPubkey> {
@@ -68,6 +109,54 @@ impl CredentialEntry {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialSnapshot {
+    version: u32,
+    credentials: HashMap<String, CredentialEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CredentialFileFormat {
+    Snapshot(CredentialSnapshot),
+    Legacy(HashMap<String, LegacyCredentialEntry>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialManagerError {
+    #[error("credential storage path must be absolute")]
+    RelativeStoragePath,
+    #[error("credential storage path must name a regular file")]
+    InvalidStorageFile,
+    #[error("credential storage parent must be a restricted directory")]
+    InvalidStorageParent,
+    #[error("an interrupted credential storage write requires operator recovery")]
+    InterruptedWrite,
+    #[error("credential storage exceeds the configured size limit")]
+    StorageTooLarge,
+    #[error("credential storage contains invalid data")]
+    InvalidStorageData,
+    #[error("credential storage I/O failed during {operation}: {source}")]
+    StorageIo {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("credential authority ID is already revoked")]
+    CredentialRevoked,
+    #[error("credential authority ID is already expired")]
+    CredentialExpired,
+    #[error("credential lifetime is outside the supported range")]
+    InvalidLifetime,
+}
+
+impl CredentialManagerError {
+    fn io(operation: &'static str, source: io::Error) -> Self {
+        Self::StorageIo { operation, source }
+    }
+}
+
 pub struct CredentialManager {
     credentials: Mutex<HashMap<String, CredentialEntry>>,
     storage_path: Option<PathBuf>,
@@ -75,12 +164,30 @@ pub struct CredentialManager {
 
 impl CredentialManager {
     pub fn new(storage_path: Option<PathBuf>) -> Self {
-        let mgr = CredentialManager {
-            credentials: Mutex::new(HashMap::new()),
-            storage_path,
+        Self::try_new(storage_path).unwrap_or_else(|error| {
+            panic!("failed to initialize credential authority storage: {error}")
+        })
+    }
+
+    pub fn try_new(storage_path: Option<PathBuf>) -> Result<Self, CredentialManagerError> {
+        let credentials = if let Some(path) = storage_path.as_deref() {
+            Self::validate_storage_path(path)?;
+            let temp_path = Self::temporary_path(path)?;
+            if temp_path
+                .try_exists()
+                .map_err(|error| CredentialManagerError::io("checking temporary file", error))?
+            {
+                return Err(CredentialManagerError::InterruptedWrite);
+            }
+            Self::load_from_disk(path)?
+        } else {
+            HashMap::new()
         };
-        mgr.load_from_disk();
-        mgr
+
+        Ok(Self {
+            credentials: Mutex::new(credentials),
+            storage_path,
+        })
     }
 
     pub fn generate_credential(
@@ -90,7 +197,7 @@ impl CredentialManager {
         allowed_proxy_cidrs: Vec<String>,
         ttl: Duration,
     ) -> (String, String) {
-        self.generate_credential_with_options(
+        self.try_generate_credential_with_options(
             groups,
             allow_relay,
             allowed_proxy_cidrs,
@@ -98,6 +205,7 @@ impl CredentialManager {
             None,
             true,
         )
+        .unwrap_or_else(|error| panic!("failed to persist generated credential: {error}"))
     }
 
     pub fn generate_credential_with_id(
@@ -108,7 +216,7 @@ impl CredentialManager {
         ttl: Duration,
         credential_id: Option<String>,
     ) -> (String, String) {
-        self.generate_credential_with_options(
+        self.try_generate_credential_with_options(
             groups,
             allow_relay,
             allowed_proxy_cidrs,
@@ -116,6 +224,7 @@ impl CredentialManager {
             credential_id,
             true,
         )
+        .unwrap_or_else(|error| panic!("failed to persist generated credential: {error}"))
     }
 
     pub fn generate_credential_with_options(
@@ -127,15 +236,40 @@ impl CredentialManager {
         credential_id: Option<String>,
         reusable: bool,
     ) -> (String, String) {
+        self.try_generate_credential_with_options(
+            groups,
+            allow_relay,
+            allowed_proxy_cidrs,
+            ttl,
+            credential_id,
+            reusable,
+        )
+        .unwrap_or_else(|error| panic!("failed to persist generated credential: {error}"))
+    }
+
+    pub fn try_generate_credential_with_options(
+        &self,
+        groups: Vec<String>,
+        allow_relay: bool,
+        allowed_proxy_cidrs: Vec<String>,
+        ttl: Duration,
+        credential_id: Option<String>,
+        reusable: bool,
+    ) -> Result<(String, String), CredentialManagerError> {
         let mut credentials = self.credentials.lock().unwrap();
         let id = if let Some(id) = credential_id
             .map(|x| x.trim().to_string())
             .filter(|x| !x.is_empty())
         {
-            if let Some(existing) = credentials.get(&id)
-                && !existing.secret.is_empty()
-            {
-                return (id, existing.secret.clone());
+            if let Some(existing) = credentials.get(&id) {
+                if existing.revoked_at_unix.is_some() {
+                    return Err(CredentialManagerError::CredentialRevoked);
+                }
+                if !existing.is_active_at(current_unix_timestamp()) {
+                    return Err(CredentialManagerError::CredentialExpired);
+                }
+                self.save_to_disk(&credentials)?;
+                return Ok((id, existing.secret.clone()));
             }
             id
         } else {
@@ -143,11 +277,13 @@ impl CredentialManager {
         };
 
         let (entry, secret) =
-            Self::build_entry(groups, allow_relay, allowed_proxy_cidrs, reusable, ttl);
-        credentials.insert(id.clone(), entry);
-        drop(credentials);
-        self.save_to_disk();
-        (id, secret)
+            Self::build_entry(groups, allow_relay, allowed_proxy_cidrs, reusable, ttl)?;
+        let mut next_credentials = credentials.clone();
+        next_credentials.insert(id.clone(), entry);
+        Self::validate_credentials(&next_credentials)?;
+        self.save_to_disk(&next_credentials)?;
+        *credentials = next_credentials;
+        Ok((id, secret))
     }
 
     fn build_entry(
@@ -156,7 +292,7 @@ impl CredentialManager {
         allowed_proxy_cidrs: Vec<String>,
         reusable: bool,
         ttl: Duration,
-    ) -> (CredentialEntry, String) {
+    ) -> Result<(CredentialEntry, String), CredentialManagerError> {
         let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let public = PublicKey::from(&private);
         let pubkey = BASE64_STANDARD.encode(public.as_bytes());
@@ -166,7 +302,11 @@ impl CredentialManager {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let expiry_unix = now + ttl.as_secs() as i64;
+        let ttl_seconds =
+            i64::try_from(ttl.as_secs()).map_err(|_| CredentialManagerError::InvalidLifetime)?;
+        let expiry_unix = now
+            .checked_add(ttl_seconds)
+            .ok_or(CredentialManagerError::InvalidLifetime)?;
 
         let entry = CredentialEntry {
             pubkey,
@@ -177,21 +317,36 @@ impl CredentialManager {
             reusable,
             expiry_unix,
             created_at_unix: now,
+            revoked_at_unix: None,
         };
-        (entry, secret)
+        Ok((entry, secret))
     }
 
     pub fn revoke_credential(&self, credential_id: &str) -> bool {
-        let removed = self
-            .credentials
-            .lock()
-            .unwrap()
-            .remove(credential_id)
-            .is_some();
-        if removed {
-            self.save_to_disk();
+        self.try_revoke_credential(credential_id)
+            .unwrap_or_else(|error| panic!("failed to persist credential revocation: {error}"))
+    }
+
+    pub fn try_revoke_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<bool, CredentialManagerError> {
+        let mut credentials = self.credentials.lock().unwrap();
+        let Some(existing) = credentials.get(credential_id) else {
+            return Ok(false);
+        };
+        if existing.revoked_at_unix.is_some() {
+            return Ok(false);
         }
-        removed
+
+        let mut next_credentials = credentials.clone();
+        next_credentials
+            .get_mut(credential_id)
+            .expect("credential was present while manager lock was held")
+            .revoked_at_unix = Some(current_unix_timestamp());
+        self.save_to_disk(&next_credentials)?;
+        *credentials = next_credentials;
+        Ok(true)
     }
 
     pub fn get_trusted_pubkeys(&self, network_secret: &str) -> Vec<TrustedCredentialPubkeyProof> {
@@ -247,42 +402,277 @@ impl CredentialManager {
             .collect()
     }
 
-    fn save_to_disk(&self) {
+    fn save_to_disk(
+        &self,
+        credentials: &HashMap<String, CredentialEntry>,
+    ) -> Result<(), CredentialManagerError> {
         let Some(path) = &self.storage_path else {
-            return;
+            return Ok(());
         };
-        let creds = self.credentials.lock().unwrap();
-        if let Ok(json) = serde_json::to_string_pretty(&*creds)
-            && let Err(e) = std::fs::write(path, json)
-        {
-            tracing::warn!(?e, "failed to save credentials to disk");
+        Self::validate_storage_path(path)?;
+        Self::validate_credentials(credentials)?;
+
+        let snapshot = CredentialSnapshot {
+            version: CREDENTIAL_FILE_VERSION,
+            credentials: credentials.clone(),
+        };
+        let serialized = serde_json::to_vec(&snapshot)
+            .map_err(|_| CredentialManagerError::InvalidStorageData)?;
+        if serialized.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+            return Err(CredentialManagerError::StorageTooLarge);
+        }
+
+        Self::write_atomic(path, &serialized)
+    }
+
+    fn load_from_disk(
+        path: &Path,
+    ) -> Result<HashMap<String, CredentialEntry>, CredentialManagerError> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) => return Err(CredentialManagerError::io("reading metadata", error)),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(CredentialManagerError::InvalidStorageFile);
+        }
+        if metadata.len() > MAX_CREDENTIAL_FILE_BYTES {
+            return Err(CredentialManagerError::StorageTooLarge);
+        }
+
+        Self::restrict_storage_permissions(path)?;
+        let file = File::open(path)
+            .map_err(|error| CredentialManagerError::io("opening storage", error))?;
+        let mut data = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| CredentialManagerError::io("reading storage", error))?;
+        if data.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+            return Err(CredentialManagerError::StorageTooLarge);
+        }
+
+        let parsed = serde_json::from_slice::<CredentialFileFormat>(&data)
+            .map_err(|_| CredentialManagerError::InvalidStorageData)?;
+        let credentials = match parsed {
+            CredentialFileFormat::Snapshot(snapshot) => {
+                if snapshot.version != CREDENTIAL_FILE_VERSION {
+                    return Err(CredentialManagerError::InvalidStorageData);
+                }
+                snapshot.credentials
+            }
+            CredentialFileFormat::Legacy(credentials) => credentials
+                .into_iter()
+                .map(|(credential_id, entry)| (credential_id, entry.into()))
+                .collect(),
+        };
+        Self::validate_credentials(&credentials)?;
+        Ok(credentials)
+    }
+
+    fn validate_credentials(
+        credentials: &HashMap<String, CredentialEntry>,
+    ) -> Result<(), CredentialManagerError> {
+        if credentials.len() > MAX_CREDENTIALS {
+            return Err(CredentialManagerError::InvalidStorageData);
+        }
+
+        let mut public_keys = HashSet::with_capacity(credentials.len());
+        for (credential_id, entry) in credentials {
+            if credential_id.is_empty()
+                || credential_id.len() > MAX_CREDENTIAL_ID_BYTES
+                || credential_id.trim() != credential_id
+                || credential_id.chars().any(char::is_control)
+                || entry.groups.len() > MAX_GROUPS_PER_CREDENTIAL
+                || entry.allowed_proxy_cidrs.len() > MAX_ALLOWED_PROXY_CIDRS
+                || entry.groups.iter().any(|group| {
+                    group.is_empty()
+                        || group.len() > MAX_GROUP_BYTES
+                        || group.chars().any(char::is_control)
+                })
+                || entry.created_at_unix < 0
+                || entry.expiry_unix < entry.created_at_unix
+                || entry
+                    .revoked_at_unix
+                    .is_some_and(|revoked_at| revoked_at < entry.created_at_unix)
+            {
+                return Err(CredentialManagerError::InvalidStorageData);
+            }
+
+            let public_key = Self::decode_32_byte_b64(&entry.pubkey)
+                .ok_or(CredentialManagerError::InvalidStorageData)?;
+            let secret = Self::decode_32_byte_b64(&entry.secret)
+                .ok_or(CredentialManagerError::InvalidStorageData)?;
+            let derived_public = PublicKey::from(&StaticSecret::from(secret));
+            if derived_public.as_bytes() != &public_key || !public_keys.insert(public_key) {
+                return Err(CredentialManagerError::InvalidStorageData);
+            }
+
+            for cidr in &entry.allowed_proxy_cidrs {
+                if cidr.parse::<cidr::IpCidr>().is_err() {
+                    return Err(CredentialManagerError::InvalidStorageData);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_storage_path(path: &Path) -> Result<(), CredentialManagerError> {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(CredentialManagerError::RelativeStoragePath);
+        }
+        let parent = path
+            .parent()
+            .ok_or(CredentialManagerError::InvalidStorageParent)?;
+        let parent_metadata = std::fs::symlink_metadata(parent)
+            .map_err(|error| CredentialManagerError::io("reading parent metadata", error))?;
+        if !parent_metadata.file_type().is_dir() {
+            return Err(CredentialManagerError::InvalidStorageParent);
+        }
+        Self::validate_parent_permissions(&parent_metadata)?;
+
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+            Ok(_) => Err(CredentialManagerError::InvalidStorageFile),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(CredentialManagerError::io(
+                "reading storage metadata",
+                error,
+            )),
         }
     }
 
-    fn load_from_disk(&self) {
-        let Some(path) = &self.storage_path else {
-            return;
-        };
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return;
-        };
-        match serde_json::from_str::<HashMap<String, CredentialEntry>>(&data) {
-            Ok(loaded) => {
-                *self.credentials.lock().unwrap() = loaded;
-                tracing::info!("loaded credentials from {}", path.display());
-            }
-            Err(e) => {
-                tracing::warn!(?e, "failed to parse credentials file");
-            }
+    #[cfg(unix)]
+    fn validate_parent_permissions(
+        metadata: &std::fs::Metadata,
+    ) -> Result<(), CredentialManagerError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(CredentialManagerError::InvalidStorageParent);
         }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_parent_permissions(
+        _metadata: &std::fs::Metadata,
+    ) -> Result<(), CredentialManagerError> {
+        Ok(())
+    }
+
+    fn temporary_path(path: &Path) -> Result<PathBuf, CredentialManagerError> {
+        let file_name = path
+            .file_name()
+            .ok_or(CredentialManagerError::InvalidStorageFile)?;
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(".tmp");
+        Ok(path.with_file_name(temp_name))
+    }
+
+    fn write_atomic(path: &Path, data: &[u8]) -> Result<(), CredentialManagerError> {
+        let temp_path = Self::temporary_path(path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let mut created_temp = false;
+        let result = (|| {
+            let mut file = options
+                .open(&temp_path)
+                .map_err(|error| CredentialManagerError::io("creating temporary file", error))?;
+            created_temp = true;
+            file.write_all(data)
+                .map_err(|error| CredentialManagerError::io("writing temporary file", error))?;
+            file.sync_all()
+                .map_err(|error| CredentialManagerError::io("syncing temporary file", error))?;
+            drop(file);
+            Self::restrict_storage_permissions(&temp_path)?;
+            Self::replace_file(&temp_path, path)
+                .map_err(|error| CredentialManagerError::io("replacing storage", error))?;
+            if let Err(error) = Self::sync_parent(path) {
+                tracing::error!(
+                    error = %error,
+                    "credential storage was replaced but parent directory sync failed"
+                );
+            }
+            Ok(())
+        })();
+
+        if result.is_err() && created_temp {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
+
+    #[cfg(windows)]
+    fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::Storage::FileSystem::{
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+            },
+            core::PCWSTR,
+        };
+
+        let temp_wide: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(temp_wide.as_ptr()),
+                PCWSTR(path_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
+        std::fs::rename(temp_path, path)
+    }
+
+    #[cfg(unix)]
+    fn sync_parent(path: &Path) -> Result<(), CredentialManagerError> {
+        let parent = File::open(
+            path.parent()
+                .ok_or(CredentialManagerError::InvalidStorageParent)?,
+        )
+        .map_err(|error| CredentialManagerError::io("opening parent directory", error))?;
+        parent
+            .sync_all()
+            .map_err(|error| CredentialManagerError::io("syncing parent directory", error))
+    }
+
+    #[cfg(not(unix))]
+    fn sync_parent(_path: &Path) -> Result<(), CredentialManagerError> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn restrict_storage_permissions(path: &Path) -> Result<(), CredentialManagerError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| CredentialManagerError::io("restricting storage permissions", error))
+    }
+
+    #[cfg(not(unix))]
+    fn restrict_storage_permissions(_path: &Path) -> Result<(), CredentialManagerError> {
+        Ok(())
     }
 
     fn decode_pubkey_b64(s: &str) -> Option<Vec<u8>> {
-        let decoded = BASE64_STANDARD.decode(s).ok()?;
-        if decoded.len() != 32 {
-            return None;
-        }
-        Some(decoded)
+        Self::decode_32_byte_b64(s).map(Vec::from)
+    }
+
+    fn decode_32_byte_b64(s: &str) -> Option<[u8; 32]> {
+        let decoded: [u8; 32] = BASE64_STANDARD.decode(s).ok()?.try_into().ok()?;
+        (BASE64_STANDARD.encode(decoded) == s).then_some(decoded)
     }
 }
 
@@ -479,28 +869,97 @@ mod tests {
     fn test_persistence_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("creds.json");
+        let fixed_id = "persisted-authority-id".to_string();
+        let original_secret;
 
         // Create and save
         {
             let mgr = CredentialManager::new(Some(path.clone()));
-            mgr.generate_credential(
+            let (id, secret) = mgr.generate_credential_with_id(
                 vec!["persist_group".to_string()],
                 true,
                 vec!["10.0.0.0/24".to_string()],
                 Duration::from_secs(3600),
+                Some(fixed_id.clone()),
             );
+            assert_eq!(id, fixed_id);
+            original_secret = secret;
             assert_eq!(mgr.list_credentials().len(), 1);
         }
 
         // Load from disk
         {
             let mgr = CredentialManager::new(Some(path));
+            let (restored_id, restored_secret) = mgr.generate_credential_with_id(
+                vec!["different-group".to_string()],
+                false,
+                vec![],
+                Duration::from_secs(7200),
+                Some(fixed_id.clone()),
+            );
+            assert_eq!(restored_id, fixed_id);
+            assert_eq!(restored_secret, original_secret);
+
+            let secret_bytes: [u8; 32] = BASE64_STANDARD
+                .decode(&restored_secret)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let restored_public = PublicKey::from(&StaticSecret::from(secret_bytes));
+            assert!(mgr.is_pubkey_trusted(restored_public.as_bytes()));
+
             let list = mgr.list_credentials();
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].groups, vec!["persist_group".to_string()]);
             assert!(list[0].allow_relay);
             assert_eq!(list[0].reusable, Some(true));
         }
+    }
+
+    #[test]
+    fn test_idempotent_issue_repairs_missing_storage_before_returning_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let fixed_id = "persisted-retry-id".to_string();
+        let mgr = CredentialManager::try_new(Some(path.clone())).unwrap();
+        let (_, original_secret) = mgr
+            .try_generate_credential_with_options(
+                vec!["canary".to_string()],
+                false,
+                vec!["10.254.240.16/32".to_string()],
+                Duration::from_secs(3600),
+                Some(fixed_id.clone()),
+                true,
+            )
+            .unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let (_, retried_secret) = mgr
+            .try_generate_credential_with_options(
+                vec!["ignored-on-retry".to_string()],
+                false,
+                vec![],
+                Duration::from_secs(3600),
+                Some(fixed_id.clone()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(retried_secret, original_secret);
+        assert!(path.is_file());
+
+        drop(mgr);
+        let restored = CredentialManager::try_new(Some(path)).unwrap();
+        let (_, restored_secret) = restored
+            .try_generate_credential_with_options(
+                vec![],
+                false,
+                vec![],
+                Duration::from_secs(3600),
+                Some(fixed_id),
+                true,
+            )
+            .unwrap();
+        assert_eq!(restored_secret, original_secret);
     }
 
     #[test]
@@ -578,19 +1037,25 @@ mod tests {
     fn test_load_old_credentials_default_to_reusable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy-creds.json");
+        let secret = [7_u8; 32];
+        let public = PublicKey::from(&StaticSecret::from(secret));
+        let public_b64 = BASE64_STANDARD.encode(public.as_bytes());
+        let secret_b64 = BASE64_STANDARD.encode(secret);
         std::fs::write(
             &path,
-            r#"{
-  "legacy-id": {
-    "pubkey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-    "secret": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            format!(
+                r#"{{
+  "legacy-id": {{
+    "pubkey": "{public_b64}",
+    "secret": "{secret_b64}",
     "groups": ["legacy"],
     "allow_relay": false,
     "allowed_proxy_cidrs": [],
     "expiry_unix": 4102444800,
     "created_at_unix": 1700000000
-  }
-}"#,
+  }}
+}}"#
+            ),
         )
         .unwrap();
 
@@ -599,5 +1064,187 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].credential_id, "legacy-id");
         assert_eq!(list[0].reusable, Some(true));
+    }
+
+    #[test]
+    fn test_revocation_tombstone_survives_restart_and_prevents_reissue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let fixed_id = "revoked-authority-id".to_string();
+        let public_key;
+
+        {
+            let mgr = CredentialManager::try_new(Some(path.clone())).unwrap();
+            let (_, secret) = mgr
+                .try_generate_credential_with_options(
+                    vec!["canary".to_string()],
+                    false,
+                    vec!["10.254.240.16/32".to_string()],
+                    Duration::from_secs(3600),
+                    Some(fixed_id.clone()),
+                    true,
+                )
+                .unwrap();
+            let secret_bytes: [u8; 32] =
+                BASE64_STANDARD.decode(secret).unwrap().try_into().unwrap();
+            public_key = *PublicKey::from(&StaticSecret::from(secret_bytes)).as_bytes();
+            assert!(mgr.try_revoke_credential(&fixed_id).unwrap());
+            assert!(!mgr.is_pubkey_trusted(&public_key));
+        }
+
+        let mgr = CredentialManager::try_new(Some(path)).unwrap();
+        assert!(!mgr.is_pubkey_trusted(&public_key));
+        assert!(mgr.list_credentials().is_empty());
+        assert!(!mgr.try_revoke_credential(&fixed_id).unwrap());
+        assert!(matches!(
+            mgr.try_generate_credential_with_options(
+                vec!["canary".to_string()],
+                false,
+                vec![],
+                Duration::from_secs(3600),
+                Some(fixed_id),
+                true,
+            ),
+            Err(CredentialManagerError::CredentialRevoked)
+        ));
+    }
+
+    #[test]
+    fn test_corrupt_or_non_strict_storage_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let malformed_path = dir.path().join("malformed.json");
+        std::fs::write(&malformed_path, b"{not-json").unwrap();
+        assert!(matches!(
+            CredentialManager::try_new(Some(malformed_path)),
+            Err(CredentialManagerError::InvalidStorageData)
+        ));
+
+        let unknown_field_path = dir.path().join("unknown-field.json");
+        std::fs::write(
+            &unknown_field_path,
+            br#"{"version":1,"credentials":{},"unexpected":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            CredentialManager::try_new(Some(unknown_field_path)),
+            Err(CredentialManagerError::InvalidStorageData)
+        ));
+    }
+
+    #[test]
+    fn test_oversized_storage_fails_closed_before_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_CREDENTIAL_FILE_BYTES + 1).unwrap();
+
+        assert!(matches!(
+            CredentialManager::try_new(Some(path)),
+            Err(CredentialManagerError::StorageTooLarge)
+        ));
+    }
+
+    #[test]
+    fn test_interrupted_write_marker_fails_closed_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let temp_path = CredentialManager::temporary_path(&path).unwrap();
+        std::fs::write(temp_path, b"incomplete").unwrap();
+
+        assert!(matches!(
+            CredentialManager::try_new(Some(path)),
+            Err(CredentialManagerError::InterruptedWrite)
+        ));
+    }
+
+    #[test]
+    fn test_write_failure_does_not_publish_credential_or_mutate_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let mgr = CredentialManager::try_new(Some(path.clone())).unwrap();
+        let temp_path = CredentialManager::temporary_path(&path).unwrap();
+        std::fs::write(&temp_path, b"occupied").unwrap();
+
+        assert!(matches!(
+            mgr.try_generate_credential_with_options(
+                vec!["canary".to_string()],
+                false,
+                vec![],
+                Duration::from_secs(3600),
+                Some("write-failure-id".to_string()),
+                true,
+            ),
+            Err(CredentialManagerError::StorageIo {
+                operation: "creating temporary file",
+                ..
+            })
+        ));
+        assert!(mgr.list_credentials().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_revocation_write_failure_keeps_active_lineage_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let mgr = CredentialManager::try_new(Some(path.clone())).unwrap();
+        let (id, secret) = mgr
+            .try_generate_credential_with_options(
+                vec!["canary".to_string()],
+                false,
+                vec![],
+                Duration::from_secs(3600),
+                Some("revoke-write-failure-id".to_string()),
+                true,
+            )
+            .unwrap();
+        let secret_bytes: [u8; 32] = BASE64_STANDARD.decode(secret).unwrap().try_into().unwrap();
+        let public_key = *PublicKey::from(&StaticSecret::from(secret_bytes)).as_bytes();
+        let temp_path = CredentialManager::temporary_path(&path).unwrap();
+        std::fs::write(&temp_path, b"occupied").unwrap();
+
+        assert!(matches!(
+            mgr.try_revoke_credential(&id),
+            Err(CredentialManagerError::StorageIo {
+                operation: "creating temporary file",
+                ..
+            })
+        ));
+        assert!(mgr.is_pubkey_trusted(&public_key));
+
+        std::fs::remove_file(temp_path).unwrap();
+        drop(mgr);
+        let restored = CredentialManager::try_new(Some(path)).unwrap();
+        assert!(restored.is_pubkey_trusted(&public_key));
+    }
+
+    #[test]
+    fn test_relative_storage_path_is_rejected() {
+        assert!(matches!(
+            CredentialManager::try_new(Some(PathBuf::from("credentials.json"))),
+            Err(CredentialManagerError::RelativeStoragePath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persisted_secret_file_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let mgr = CredentialManager::try_new(Some(path.clone())).unwrap();
+        mgr.try_generate_credential_with_options(
+            vec!["canary".to_string()],
+            false,
+            vec![],
+            Duration::from_secs(3600),
+            None,
+            true,
+        )
+        .unwrap();
+
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
