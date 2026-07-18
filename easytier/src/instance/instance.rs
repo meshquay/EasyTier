@@ -1127,6 +1127,9 @@ impl Instance {
     }
 
     pub async fn run(&mut self) -> Result<(), Error> {
+        self.global_ctx
+            .get_acl_filter()
+            .reload_rules(AclRuleBuilder::build(&self.global_ctx)?.as_ref());
         self.prepare_public_ipv6_config().await?;
         self.listener_manager
             .lock()
@@ -1177,10 +1180,6 @@ impl Instance {
                 self.quic_proxy = Some(quic_proxy);
             }
         }
-
-        self.global_ctx
-            .get_acl_filter()
-            .reload_rules(AclRuleBuilder::build(&self.global_ctx)?.as_ref());
 
         // run after tun device created, so listener can bind to tun device, which may be required by win 10
         self.ip_proxy = Some(IpProxy::new(
@@ -1754,10 +1753,14 @@ impl Drop for Instance {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{Arc, atomic::Ordering},
+    };
 
     use crate::{
         common::{
+            acl_processor::PacketInfo,
             config::{ConfigLoader, TomlConfigLoader},
             global_ctx::tests::get_mock_global_ctx,
         },
@@ -1798,6 +1801,37 @@ mod tests {
             udp_whitelist: vec![],
             revision: Some(revision),
         }
+    }
+
+    #[tokio::test]
+    async fn configured_acl_is_active_before_instance_run() {
+        let config = TomlConfigLoader::default();
+        config.set_acl(Some(a09_drop_inbound_acl()));
+        let inst = Instance::new(config);
+        let packet = PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 93, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 93, 0, 3)),
+            src_port: Some(45_000),
+            dst_port: Some(17_890),
+            protocol: crate::proto::acl::Protocol::Tcp,
+            packet_size: 64,
+            src_groups: Arc::new(vec!["easytier:direct-tcp".to_string()]),
+            dst_groups: Arc::new(Vec::new()),
+        };
+
+        let result = inst
+            .get_global_ctx()
+            .get_acl_filter()
+            .get_processor()
+            .process_packet(&packet, ChainType::Inbound);
+
+        assert_eq!(result.action, Action::Drop);
+        assert_eq!(
+            inst.get_config_patcher()
+                .acl_apply_revision
+                .load(Ordering::Relaxed),
+            0
+        );
     }
 
     #[tokio::test]

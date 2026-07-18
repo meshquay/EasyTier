@@ -306,6 +306,10 @@ impl GlobalCtx {
         let credential_storage_path = config_fs.get_credential_file();
         let credential_manager = Arc::new(CredentialManager::new(credential_storage_path));
 
+        let acl_filter = Arc::new(AclFilter::new());
+        let configured_acl = config_fs.get_acl();
+        acl_filter.reload_rules(configured_acl.as_ref());
+
         GlobalCtx {
             inst_name: config_fs.get_inst_name(),
             id,
@@ -342,7 +346,7 @@ impl GlobalCtx {
 
             stats_manager: Arc::new(StatsManager::new()),
 
-            acl_filter: Arc::new(AclFilter::new()),
+            acl_filter,
 
             credential_manager,
 
