@@ -83,15 +83,44 @@ impl PeerManagerRpcService {
         ctrl: &BaseController,
         peer_manager: &PeerManager,
     ) -> Result<(), rpc_types::error::Error> {
-        if let Some(from_peer) = ctrl.source_peer_id()
-            && from_peer != peer_manager.my_peer_id()
-        {
+        if authority_rpc_is_remote(ctrl, peer_manager.my_peer_id()) {
             return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
                 "credential authority RPC is local-only"
             )));
         }
 
         Ok(())
+    }
+}
+
+fn authority_rpc_is_remote(ctrl: &BaseController, local_peer_id: u32) -> bool {
+    let Some(from_peer) = ctrl.source_peer_id() else {
+        return false;
+    };
+    from_peer != local_peer_id && ctrl.destination_peer_id() != Some(from_peer)
+}
+
+#[cfg(test)]
+mod authority_rpc_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_and_local_authority_rpc_are_not_remote() {
+        let mut standalone = BaseController::default();
+        standalone.set_peer_ids(1, 1);
+        assert!(!authority_rpc_is_remote(&standalone, 42));
+
+        let mut local_peer = BaseController::default();
+        local_peer.set_peer_ids(42, 42);
+        assert!(!authority_rpc_is_remote(&local_peer, 42));
+        assert!(!authority_rpc_is_remote(&BaseController::default(), 42));
+    }
+
+    #[test]
+    fn remote_authority_rpc_remains_denied() {
+        let mut remote = BaseController::default();
+        remote.set_peer_ids(41, 42);
+        assert!(authority_rpc_is_remote(&remote, 42));
     }
 }
 
