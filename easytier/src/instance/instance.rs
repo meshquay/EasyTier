@@ -1451,6 +1451,7 @@ impl Instance {
         pub struct ConfigRpcService {
             patcher: InstanceConfigPatcher,
             global_ctx: Weak<GlobalCtx>,
+            local_peer_id: u32,
         }
 
         #[async_trait::async_trait]
@@ -1462,7 +1463,7 @@ impl Instance {
                 ctrl: Self::Controller,
                 request: PatchConfigRequest,
             ) -> crate::proto::rpc_types::error::Result<PatchConfigResponse> {
-                if ctrl.source_peer_id().is_some() {
+                if config_rpc_is_remote(&ctrl, self.local_peer_id) {
                     return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
                         "config patch RPC is local-only"
                     )));
@@ -1499,6 +1500,7 @@ impl Instance {
         ConfigRpcService {
             patcher: self.get_config_patcher(),
             global_ctx: Arc::downgrade(&self.global_ctx),
+            local_peer_id: self.peer_manager.my_peer_id(),
         }
     }
 
@@ -1751,6 +1753,13 @@ impl Drop for Instance {
     }
 }
 
+fn config_rpc_is_remote(ctrl: &BaseController, local_peer_id: u32) -> bool {
+    let Some(from_peer) = ctrl.source_peer_id() else {
+        return false;
+    };
+    from_peer != local_peer_id && ctrl.destination_peer_id() != Some(from_peer)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1769,8 +1778,26 @@ mod tests {
             acl::{Acl, AclV1, Action, Chain, ChainType},
             api::config::{AclPatch, ConfigPatchAction, InstanceConfigPatch, StringPatch},
             rpc_impl::standalone::RpcServerHook,
+            rpc_types::controller::BaseController,
         },
     };
+
+    use super::config_rpc_is_remote;
+
+    #[test]
+    fn standalone_and_local_config_rpc_are_not_remote() {
+        let mut standalone = BaseController::default();
+        standalone.set_peer_ids(1, 1);
+        assert!(!config_rpc_is_remote(&standalone, 42));
+
+        let mut local = BaseController::default();
+        local.set_peer_ids(42, 7);
+        assert!(!config_rpc_is_remote(&local, 42));
+
+        let mut remote = BaseController::default();
+        remote.set_peer_ids(7, 42);
+        assert!(config_rpc_is_remote(&remote, 42));
+    }
 
     fn a09_drop_inbound_acl() -> Acl {
         Acl {
