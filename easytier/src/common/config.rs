@@ -510,8 +510,8 @@ pub fn process_secure_mode_cfg(mut user_cfg: SecureModeConfig) -> anyhow::Result
             user_cfg.local_public_key = Some(BASE64_STANDARD.encode(public.as_bytes()));
         }
         Some(ref user_pub) => {
-            let public = user_cfg.public_key()?;
-            if *user_pub != BASE64_STANDARD.encode(public.as_bytes()) {
+            let configured_public = user_cfg.public_key()?;
+            if configured_public.as_bytes() != public.as_bytes() {
                 return Err(anyhow::anyhow!(
                     "local public key {} does not match generated public key {}",
                     user_pub,
@@ -522,6 +522,13 @@ pub fn process_secure_mode_cfg(mut user_cfg: SecureModeConfig) -> anyhow::Result
     }
 
     Ok(user_cfg)
+}
+
+fn process_loaded_secure_mode(config: &TomlConfigLoader) -> anyhow::Result<()> {
+    if let Some(secure_mode) = config.get_secure_mode() {
+        config.set_secure_mode(Some(process_secure_mode_cfg(secure_mode)?));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -1219,6 +1226,7 @@ pub async fn load_config_from_file(
             .await
             .context("failed to read config from stdin")?;
         let config = TomlConfigLoader::new_from_str(&stdin)?;
+        process_loaded_secure_mode(&config)?;
         return Ok((config, ConfigFileControl::STATIC_CONFIG));
     }
 
@@ -1248,6 +1256,12 @@ pub async fn load_config_from_file(
 
     let config = TomlConfigLoader::new_from_str(&expanded_config_str)
         .with_context(|| format!("failed to load config file: {:?}", config_file))?;
+    process_loaded_secure_mode(&config).with_context(|| {
+        format!(
+            "failed to process secure mode in config file: {:?}",
+            config_file
+        )
+    })?;
 
     let mut control = ConfigFileControl::from_path(config_file.clone()).await;
 
@@ -1286,6 +1300,63 @@ pub mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn secure_mode_rejects_mismatched_public_key() {
+        let private_key = x25519_dalek::StaticSecret::from([7_u8; 32]);
+        let other_private_key = x25519_dalek::StaticSecret::from([8_u8; 32]);
+        let other_public_key = x25519_dalek::PublicKey::from(&other_private_key);
+        let error = process_secure_mode_cfg(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(other_public_key.as_bytes())),
+        })
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not match generated public key")
+        );
+    }
+
+    #[tokio::test]
+    async fn config_file_derives_secure_mode_public_key() {
+        let private_key = x25519_dalek::StaticSecret::from([9_u8; 32]);
+        let expected_public_key = x25519_dalek::PublicKey::from(&private_key);
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let config_content = format!(
+            r#"
+instance_name = "secure-mode-file-test"
+
+[network_identity]
+network_name = "secure-mode-file-test"
+network_secret = "test-secret"
+
+[secure_mode]
+enabled = true
+local_private_key = "{}"
+"#,
+            BASE64_STANDARD.encode(private_key.as_bytes())
+        );
+        temp_file.write_all(config_content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        let config_path = PathBuf::from(temp_file.path());
+        let (config, _) = load_config_from_file(&config_path, None, false)
+            .await
+            .unwrap();
+        let secure_mode = config.get_secure_mode().unwrap();
+
+        assert_eq!(
+            secure_mode.local_public_key.as_deref(),
+            Some(
+                BASE64_STANDARD
+                    .encode(expected_public_key.as_bytes())
+                    .as_str()
+            )
+        );
+    }
 
     #[test]
     fn test_stun_servers_config() {
