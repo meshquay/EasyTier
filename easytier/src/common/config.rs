@@ -611,10 +611,11 @@ impl TomlConfigLoader {
         };
 
         let old_ns = config.get_network_identity();
-        config.set_network_identity(NetworkIdentity::new(
-            old_ns.network_name,
-            old_ns.network_secret.unwrap_or_default(),
-        ));
+        let network_identity = match old_ns.network_secret {
+            Some(network_secret) => NetworkIdentity::new(old_ns.network_name, network_secret),
+            None => NetworkIdentity::new_credential(old_ns.network_name),
+        };
+        config.set_network_identity(network_identity);
 
         Ok(config)
     }
@@ -1318,6 +1319,22 @@ pub mod tests {
                 .to_string()
                 .contains("does not match generated public key")
         );
+    }
+
+    #[test]
+    fn toml_config_without_network_secret_preserves_credential_identity() {
+        let config = TomlConfigLoader::new_from_str(
+            r#"
+[network_identity]
+network_name = "credential-network"
+"#,
+        )
+        .unwrap();
+
+        let identity = config.get_network_identity();
+        assert_eq!(identity.network_name, "credential-network");
+        assert!(identity.network_secret.is_none());
+        assert!(identity.network_secret_digest.is_none());
     }
 
     #[tokio::test]

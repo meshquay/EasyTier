@@ -40,6 +40,9 @@ use jemalloc_ctl::{Access as _, AsName as _, epoch, stats};
 #[cfg(target_os = "windows")]
 windows_service::define_windows_service!(ffi_service_main, win_service_main);
 
+#[cfg(target_os = "windows")]
+const DEFAULT_WINDOWS_SERVICE_NAME: &str = "GigaPortalGatewayCore";
+
 fn set_prof_active(_active: bool) {
     #[cfg(feature = "jemalloc-prof")]
     {
@@ -1286,7 +1289,11 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
     use tokio::sync::Notify;
     use windows_service::{service::*, service_control_handler::*};
 
-    _ = win_service_set_work_dir(&arg[0]);
+    let service_name = arg
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_WINDOWS_SERVICE_NAME.into());
+    _ = win_service_set_work_dir(&service_name);
 
     let cli = parse_cli();
 
@@ -1302,7 +1309,7 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
-    let status_handle = register(String::new(), event_handler).expect("register service fail");
+    let status_handle = register(service_name, event_handler).expect("register service fail");
     let next_status = ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
@@ -1534,7 +1541,8 @@ pub async fn main() -> ExitCode {
     setup_panic_handler();
 
     #[cfg(target_os = "windows")]
-    match windows_service::service_dispatcher::start(String::new(), ffi_service_main) {
+    match windows_service::service_dispatcher::start(DEFAULT_WINDOWS_SERVICE_NAME, ffi_service_main)
+    {
         Ok(_) => std::thread::park(),
         Err(e) => {
             let should_panic = if let windows_service::Error::Winapi(ref io_error) = e {
