@@ -14,7 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     config::PeerId,
-    connectivity::stun::StunInfoProvider,
+    connectivity::{hole_punch::mapped_addr, stun::StunInfoProvider},
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
     socket::udp::{UdpBindOptions, VirtualUdpSocket},
 };
@@ -85,6 +85,9 @@ where
         "selected hole-punch listener"
     );
     let remote_mapped_addr = resp.listener_mapped_addr;
+    // H1: the listener address comes from the peer. Only a global unicast
+    // target gets punch packets or a connect; refused before any bind.
+    mapped_addr::check_udp_target(remote_mapped_addr)?;
 
     let local_socket = UdpHolePunchRuntime::bind_udp(
         runtime.as_ref(),
@@ -345,8 +348,6 @@ where
         last_port_idx: &mut usize,
         my_nat_info: UdpNatType,
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
-        let udp_array = self.prepare_udp_array().await?;
-
         let resp = self
             .signaling
             .select_punch_listener(
@@ -360,6 +361,12 @@ where
             .await?;
 
         let remote_mapped_addr = resp.listener_mapped_addr;
+        // H1: the listener address comes from the peer. Only a global unicast
+        // target gets the direct connect or punch packets; refused before the
+        // candidate array or the direct-connect socket is bound.
+        mapped_addr::check_udp_target(remote_mapped_addr)?;
+
+        let udp_array = self.prepare_udp_array().await?;
 
         if self.try_direct_connect.load(Ordering::Relaxed) {
             let socket = self.runtime.bind_direct_connect_udp().await?;
@@ -532,6 +539,11 @@ where
             remote_mapped_addr.port(),
             peer_is_incremental,
         ));
+        // H1: the base address comes from the peer; the target is that address
+        // after the port offset. Only a global unicast target gets punch
+        // packets or a connect. The candidate array is bound before the request
+        // (the peer is told its mapped ports), but nothing is sent from it.
+        mapped_addr::check_udp_target(remote_mapped_addr)?;
         tracing::debug!(
             ?remote_mapped_addr,
             ?remote_ret,
@@ -624,6 +636,8 @@ mod tests {
         incoming: std::sync::Mutex<std::collections::VecDeque<(Vec<u8>, SocketAddr)>>,
         incoming_notify: tokio::sync::Notify,
         sent: std::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        /// Every send target of every socket the runtime bound.
+        all_sent: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
         drop_syn_packets: AtomicUsize,
         required_punch_packets: AtomicUsize,
     }
@@ -636,6 +650,7 @@ mod tests {
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
             self.sent.lock().unwrap().push((data.to_vec(), addr));
+            self.all_sent.lock().unwrap().push(addr);
             if crate::packet::hole_punch_packet_tid(data, HOLE_PUNCH_PACKET_BODY_LEN).is_some()
                 && self.required_punch_packets.load(Ordering::Relaxed) != 0
             {
@@ -684,6 +699,8 @@ mod tests {
         resolve_count: AtomicUsize,
         bind_options: tokio::sync::Mutex<Vec<UdpBindOptions>>,
         sockets: std::sync::Mutex<Vec<std::sync::Weak<MockSocket>>>,
+        all_sent: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+        connects: std::sync::Mutex<Vec<SocketAddr>>,
         drop_syn_packets: usize,
         required_punch_packets: usize,
     }
@@ -695,10 +712,54 @@ mod tests {
                 resolve_count: AtomicUsize::new(0),
                 bind_options: tokio::sync::Mutex::new(Vec::new()),
                 sockets: std::sync::Mutex::new(Vec::new()),
+                all_sent: Arc::new(std::sync::Mutex::new(Vec::new())),
+                connects: std::sync::Mutex::new(Vec::new()),
                 drop_syn_packets: 0,
                 required_punch_packets: 0,
             }
         }
+
+        fn sent_to(&self) -> Vec<SocketAddr> {
+            self.all_sent.lock().unwrap().clone()
+        }
+
+        fn connected_to(&self) -> Vec<SocketAddr> {
+            self.connects.lock().unwrap().clone()
+        }
+
+        /// Something was sent and connected, and only to `target`.
+        fn assert_only_reached(&self, target: SocketAddr) {
+            let sent = self.sent_to();
+            assert!(!sent.is_empty());
+            assert!(sent.iter().all(|addr| *addr == target), "{sent:?}");
+            let connects = self.connected_to();
+            assert!(!connects.is_empty());
+            assert!(connects.iter().all(|addr| *addr == target), "{connects:?}");
+        }
+    }
+
+    /// H1 targets the initiator must refuse, with whether only the release
+    /// rules refuse them (tests otherwise apply the lab rules, which let
+    /// private and shared addresses through; loopback is refused in every
+    /// build).
+    fn refused_targets() -> [(SocketAddr, bool); 3] {
+        [
+            (SocketAddr::from(([192, 168, 7, 20], 30000)), true),
+            (SocketAddr::from(([100, 64, 7, 20], 30000)), true),
+            (SocketAddr::from(([127, 0, 0, 1], 30000)), false),
+        ]
+    }
+
+    /// A global unicast target, which the release rules let through.
+    fn global_target() -> SocketAddr {
+        SocketAddr::from(([1, 1, 1, 1], 30000))
+    }
+
+    fn assert_refused(err: &UdpHolePunchClientError, target: SocketAddr) {
+        assert!(
+            err.to_string().contains("UDP hole-punch target refused"),
+            "{target}: {err}"
+        );
     }
 
     #[async_trait]
@@ -713,6 +774,7 @@ mod tests {
                 incoming: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 incoming_notify: tokio::sync::Notify::new(),
                 sent: std::sync::Mutex::new(Vec::new()),
+                all_sent: self.all_sent.clone(),
                 drop_syn_packets: AtomicUsize::new(self.drop_syn_packets),
                 required_punch_packets: AtomicUsize::new(self.required_punch_packets),
             });
@@ -751,6 +813,7 @@ mod tests {
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
         ) -> anyhow::Result<UdpPunchSocket> {
+            self.connects.lock().unwrap().push(remote);
             let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket));
             let session = layer.connect(remote).await?;
             Ok(UdpPunchSocket::new(session, remote, layer))
@@ -862,6 +925,7 @@ mod tests {
 
     struct RecordingSignaling {
         listener_requests: tokio::sync::Mutex<Vec<SelectPunchListener>>,
+        listener_mapped_addr: SocketAddr,
         confirm_transaction_id: bool,
         easy_requests: tokio::sync::Mutex<Vec<SendPunchPacketEasySym>>,
         hard_requests: tokio::sync::Mutex<Vec<SendPunchPacketHardSym>>,
@@ -907,7 +971,7 @@ mod tests {
             }));
             assert!(
                 sent.iter()
-                    .all(|(_, addr)| *addr == SocketAddr::from(([127, 0, 0, 1], 30000)))
+                    .all(|(_, addr)| *addr == SocketAddr::from(([10, 1, 0, 2], 30000)))
             );
             drop(sent);
             drop(result);
@@ -960,19 +1024,27 @@ mod tests {
     }
 
     impl RecordingSignaling {
+        /// The peer's addresses are private ones, which the lab rules of
+        /// unit tests let through (H1 refuses loopback in every build).
         fn new(next_port_index: u32) -> Self {
             Self {
                 listener_requests: tokio::sync::Mutex::new(Vec::new()),
+                listener_mapped_addr: SocketAddr::from(([10, 1, 0, 2], 30000)),
                 confirm_transaction_id: true,
                 easy_requests: tokio::sync::Mutex::new(Vec::new()),
                 hard_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_response: super::super::SendPunchPacketBothEasySymResponse {
                     is_busy: false,
-                    base_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 40144))),
+                    base_mapped_addr: Some(SocketAddr::from(([10, 1, 0, 3], 40144))),
                 },
                 next_port_index,
             }
+        }
+
+        fn with_listener_mapped_addr(mut self, listener_mapped_addr: SocketAddr) -> Self {
+            self.listener_mapped_addr = listener_mapped_addr;
+            self
         }
 
         fn with_both_response(
@@ -997,7 +1069,7 @@ mod tests {
                 .flatten();
             self.listener_requests.lock().await.push(request);
             Ok(super::super::SelectPunchListenerResponse {
-                listener_mapped_addr: SocketAddr::from(([127, 0, 0, 1], 30000)),
+                listener_mapped_addr: self.listener_mapped_addr,
                 transaction_id,
             })
         }
@@ -1063,7 +1135,7 @@ mod tests {
         let req = &easy_requests[0];
         assert_eq!(
             req.listener_mapped_addr,
-            SocketAddr::from(([127, 0, 0, 1], 30000))
+            SocketAddr::from(([10, 1, 0, 2], 30000))
         );
         assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
         assert_eq!(req.base_port_num, 10000);
@@ -1110,7 +1182,7 @@ mod tests {
         let req = &hard_requests[0];
         assert_eq!(
             req.listener_mapped_addr,
-            SocketAddr::from(([127, 0, 0, 1], 30000))
+            SocketAddr::from(([10, 1, 0, 2], 30000))
         );
         assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
         assert_eq!(req.round, 4);
@@ -1261,5 +1333,169 @@ mod tests {
             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u32
         );
         assert_eq!(req.wait_time_ms, REMOTE_WAIT_TIME_MS as u32);
+    }
+
+    /// H1, initiator side: a cone round sends to and connects to the listener
+    /// address the peer sent. A non-global one fails the round before any
+    /// bind, send or connect; a global one still punches.
+    #[tokio::test]
+    async fn cone_punch_refuses_a_non_global_listener_before_any_bind_send_or_connect() {
+        for (target, release) in refused_targets() {
+            let _release = release.then(mapped_addr::release_rules::on);
+            let runtime = Arc::new(MockRuntime::new());
+            let signaling = Arc::new(RecordingSignaling::new(0).with_listener_mapped_addr(target));
+
+            let err = punch_cone_to_cone(runtime.clone(), signaling.clone(), 2)
+                .await
+                .unwrap_err();
+
+            assert_refused(&err, target);
+            assert_eq!(signaling.listener_requests.lock().await.len(), 1);
+            assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 0);
+            assert_eq!(runtime.resolve_count.load(Ordering::Relaxed), 0);
+            assert!(runtime.sent_to().is_empty());
+            assert!(runtime.connected_to().is_empty());
+        }
+
+        let _release = mapped_addr::release_rules::on();
+        let runtime = Arc::new(MockRuntime::new());
+        let signaling =
+            Arc::new(RecordingSignaling::new(0).with_listener_mapped_addr(global_target()));
+        let socket = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            punch_cone_to_cone(runtime.clone(), signaling, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(socket.is_some());
+        runtime.assert_only_reached(global_target());
+    }
+
+    /// H1, initiator side: a sym-to-cone round connects directly to, and
+    /// sprays its candidates at, the listener address the peer sent. A
+    /// non-global one fails the round before the candidate array or the
+    /// direct-connect socket is bound and before any send or connect; a global
+    /// one still connects.
+    #[tokio::test]
+    async fn sym_to_cone_refuses_a_non_global_listener_before_any_bind_send_or_connect() {
+        for (target, release) in refused_targets() {
+            let _release = release.then(mapped_addr::release_rules::on);
+            let runtime = Arc::new(MockRuntime::new());
+            let signaling = Arc::new(RecordingSignaling::new(0).with_listener_mapped_addr(target));
+            let client = UdpSymToConePunchClient::new(
+                runtime.clone(),
+                signaling.clone(),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+
+            let mut last_port_idx = 7;
+            let err = client
+                .do_hole_punching(2, 3, &mut last_port_idx, NatType::SymmetricEasyInc.into())
+                .await
+                .unwrap_err();
+
+            assert_refused(&err, target);
+            assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 0);
+            assert!(runtime.sent_to().is_empty());
+            assert!(runtime.connected_to().is_empty());
+            assert!(signaling.easy_requests.lock().await.is_empty());
+            assert!(signaling.hard_requests.lock().await.is_empty());
+            assert_eq!(last_port_idx, 7);
+        }
+
+        let _release = mapped_addr::release_rules::on();
+        let runtime = Arc::new(MockRuntime::new());
+        let client = UdpSymToConePunchClient::new(
+            runtime.clone(),
+            Arc::new(RecordingSignaling::new(0).with_listener_mapped_addr(global_target())),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let mut last_port_idx = 7;
+        let socket = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.do_hole_punching(2, 3, &mut last_port_idx, NatType::Symmetric.into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(socket.is_some());
+        runtime.assert_only_reached(global_target());
+    }
+
+    /// H1, initiator side: a both-easy-sym round sprays at, and connects to,
+    /// the base address the peer sent after the port offset. A non-global one
+    /// fails the round before any send or connect (the candidate array is
+    /// bound before the request, and nothing is sent from it); a global one
+    /// still punches, at the offset port.
+    #[tokio::test]
+    async fn both_easy_sym_refuses_a_non_global_target_before_any_send_or_connect() {
+        for (target, release) in refused_targets() {
+            let _release = release.then(mapped_addr::release_rules::on);
+            let runtime = Arc::new(MockRuntime::new());
+            let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
+                super::super::SendPunchPacketBothEasySymResponse {
+                    is_busy: false,
+                    base_mapped_addr: Some(target),
+                },
+            ));
+            let client = UdpBothEasySymPunchClient::new(
+                runtime.clone(),
+                signaling.clone(),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+
+            let mut is_busy = true;
+            let err = client
+                .do_hole_punching(
+                    2,
+                    NatType::SymmetricEasyInc.into(),
+                    NatType::SymmetricEasyInc.into(),
+                    &mut is_busy,
+                )
+                .await
+                .unwrap_err();
+
+            assert_refused(&err, target);
+            assert!(!is_busy);
+            assert_eq!(signaling.both_requests.lock().await.len(), 1);
+            assert_eq!(
+                runtime.bind_count.load(Ordering::Relaxed),
+                UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM
+            );
+            assert!(runtime.sent_to().is_empty());
+            assert!(runtime.connected_to().is_empty());
+        }
+
+        let _release = mapped_addr::release_rules::on();
+        let mut runtime = MockRuntime::new();
+        runtime.required_punch_packets = 6;
+        let runtime = Arc::new(runtime);
+        let client = UdpBothEasySymPunchClient::new(
+            runtime.clone(),
+            Arc::new(RecordingSignaling::new(0).with_both_response(
+                super::super::SendPunchPacketBothEasySymResponse {
+                    is_busy: false,
+                    base_mapped_addr: Some(global_target()),
+                },
+            )),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let socket = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.do_hole_punching(
+                2,
+                NatType::SymmetricEasyInc.into(),
+                NatType::SymmetricEasyInc.into(),
+                &mut false,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(socket.is_some());
+        let mut offset_target = global_target();
+        offset_target.set_port(apply_peer_easy_sym_port_offset(offset_target.port(), true));
+        runtime.assert_only_reached(offset_target);
     }
 }
