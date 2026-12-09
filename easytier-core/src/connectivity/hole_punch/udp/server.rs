@@ -47,6 +47,46 @@ const MAX_EASY_SYM_PORT_NUM: u32 = 64;
 /// to. Later entries are dropped (clamped, as above); each entry adds a send
 /// per port before the packet budget is checked.
 const MAX_SYM_PUBLIC_IPS: usize = 4;
+/// Giga: bounds of a cone punch request, just above what honest clients send:
+/// 2 packets a batch, 5 batches, 400 ms apart (`client.rs`; `cone.rs:193-195`
+/// in 2.6.3). One request then sends at most 18 packets to its target
+/// (honest: 10), at most 10 a second (honest: 5), and holds the server's
+/// admission for at most 12 s, so it cannot hold up a stop. Clamped, not
+/// refused, as the sym requests.
+const MAX_CONE_PACKETS_PER_BATCH: u32 = 3;
+const MAX_CONE_BATCHES: u32 = 6;
+const MIN_CONE_PACKET_INTERVAL_MS: u32 = 300;
+const MAX_CONE_PACKET_INTERVAL_MS: u32 = 2000;
+/// Giga: the most sockets a both-easy-sym request may have this node open,
+/// just above the 25 honest clients ask for (`UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM`
+/// in `client.rs`; `both_easy_sym.rs:30` in 2.6.3). Clamped, not refused.
+const MAX_BOTH_EASY_SYM_SOCKETS: u32 = 32;
+
+/// Giga: `request` within the cone bounds above.
+fn clamp_cone_request(request: SendPunchPacketCone) -> SendPunchPacketCone {
+    let clamped = SendPunchPacketCone {
+        packet_count_per_batch: request
+            .packet_count_per_batch
+            .min(MAX_CONE_PACKETS_PER_BATCH),
+        packet_batch_count: request.packet_batch_count.min(MAX_CONE_BATCHES),
+        packet_interval_ms: request
+            .packet_interval_ms
+            .clamp(MIN_CONE_PACKET_INTERVAL_MS, MAX_CONE_PACKET_INTERVAL_MS),
+        ..request.clone()
+    };
+    if clamped != request {
+        tracing::debug!(
+            requested_per_batch = request.packet_count_per_batch,
+            requested_batches = request.packet_batch_count,
+            requested_interval_ms = request.packet_interval_ms,
+            per_batch = clamped.packet_count_per_batch,
+            batches = clamped.packet_batch_count,
+            interval_ms = clamped.packet_interval_ms,
+            "cone punch request clamped"
+        );
+    }
+    clamped
+}
 
 /// Giga: the first `MAX_SYM_PUBLIC_IPS` entries of a sym request's
 /// `public_ips`, without those H1 refuses. Refuses the request if none is
@@ -339,6 +379,7 @@ where
         let _admission = self.admit().await?;
         // H1: only a global unicast target gets packets.
         mapped_addr::check_udp_target(request.dest_addr).map_err(Self::anyhow_to_signal_error)?;
+        let request = clamp_cone_request(request);
         let (listener, observer) = self
             .common
             .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
@@ -970,7 +1011,14 @@ where
             .with_context(|| "failed to get udp port mapping")?;
 
         tracing::info!("send_punch_packet_hard_sym start");
-        let socket_count = request.udp_socket_count as usize;
+        let socket_count = request.udp_socket_count.min(MAX_BOTH_EASY_SYM_SOCKETS) as usize;
+        if request.udp_socket_count > MAX_BOTH_EASY_SYM_SOCKETS {
+            tracing::debug!(
+                requested = request.udp_socket_count,
+                socket_count,
+                "send_punch_packet_both_easy_sym udp_socket_count clamped"
+            );
+        }
         let transaction_id = request.transaction_id;
 
         let udp_array = UdpSocketArray::new_with_context(
@@ -1146,12 +1194,15 @@ mod tests {
 
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+        /// Sockets bound so far; each gets a port of its own.
+        binds: AtomicUsize,
     }
 
     impl MockRuntime {
         fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
             Self {
                 listeners: StdMutex::new(listeners.into()),
+                binds: AtomicUsize::new(0),
             }
         }
     }
@@ -1161,8 +1212,9 @@ mod tests {
         type Socket = MockSocket;
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            let bound = self.binds.fetch_add(1, Ordering::Relaxed);
             Ok(Arc::new(MockSocket {
-                local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                local_addr: SocketAddr::from(([127, 0, 0, 1], 40000 + bound as u16)),
                 sent: tokio::sync::Mutex::new(Vec::new()),
                 fail_next_send: AtomicUsize::new(0),
                 incoming: StdMutex::new(VecDeque::new()),
@@ -2288,5 +2340,113 @@ mod tests {
         server.send_punch_packet_easy_sym(easy).await.unwrap();
         assert!(!socket.sent.lock().await.is_empty());
         server.stop().await;
+    }
+
+    /// Runs a cone request on a fresh server: the packets sent to its target
+    /// and how long the request took, in milliseconds.
+    async fn cone_sends(per_batch: u32, batches: u32, interval_ms: u32) -> (usize, u128) {
+        let listener = listener(10040, Vec::new());
+        let socket = listener.socket.clone();
+        let server = UdpHolePunchServer::new(
+            Arc::new(MockRuntime::new(vec![listener])),
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        let selected = server
+            .select_punch_listener(SelectPunchListener {
+                force_new: false,
+                prefer_port_mapping: false,
+                transaction_id: None,
+            })
+            .await
+            .unwrap();
+        let dest_addr = SocketAddr::from(([198, 51, 100, 1], 20000));
+        let start = tokio::time::Instant::now();
+        server
+            .send_punch_packet_cone(SendPunchPacketCone {
+                listener_mapped_addr: selected.listener_mapped_addr,
+                dest_addr,
+                transaction_id: 9,
+                packet_count_per_batch: per_batch,
+                packet_batch_count: batches,
+                packet_interval_ms: interval_ms,
+            })
+            .await
+            .unwrap();
+        let elapsed = start.elapsed().as_millis();
+        let sent = socket
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, addr)| *addr == dest_addr)
+            .count();
+        server.stop().await;
+        (sent, elapsed)
+    }
+
+    /// Asserts a cone request sent `sent` packets over `ms` milliseconds.
+    async fn assert_cone(request: (u32, u32, u32), sent: usize, ms: u128) {
+        let (got_sent, got_ms) = cone_sends(request.0, request.1, request.2).await;
+        assert_eq!(got_sent, sent, "{request:?}");
+        assert!((ms..ms + 50).contains(&got_ms), "{request:?}: {got_ms} ms");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_cone_honest_request_is_unchanged() {
+        // client.rs (and 2.6.3's cone.rs): 2 packets a batch, 5 batches,
+        // 400 ms apart.
+        assert_cone((2, 5, 400), 10, 2000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_cone_packet_count_per_batch_is_clamped() {
+        assert_cone((1000, 5, 400), 3 * 5, 2000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_cone_packet_batch_count_is_clamped() {
+        assert_cone((2, 1_000_000, 400), 2 * 6, 6 * 400).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_cone_packet_interval_is_clamped_both_ways() {
+        assert_cone((2, 5, 0), 10, 5 * 300).await;
+        assert_cone((2, 5, u32::MAX), 10, 5 * 2000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_cone_oversized_request_sends_at_most_twice_the_honest_volume() {
+        // At most 18 packets (honest: 10) at most 10 a second (honest: 5).
+        assert_cone((u32::MAX, u32::MAX, 0), 3 * 6, 6 * 300).await;
+    }
+
+    #[tokio::test]
+    async fn udp_both_easy_sym_socket_count_is_clamped() {
+        // client.rs (and 2.6.3's both_easy_sym.rs) asks for 25 sockets.
+        for (requested, bound) in [(25, 25), (32, 32), (33, 32), (1_000_000, 32)] {
+            let runtime = Arc::new(MockRuntime::new(Vec::new()));
+            let common = Arc::new(UdpHolePunchServerCommon::new(
+                runtime.clone(),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+            ));
+            let server = UdpBothEasySymPunchServer::new(common);
+            let response = server
+                .send_punch_packet_both_easy_sym(SendPunchPacketBothEasySym {
+                    udp_socket_count: requested,
+                    public_ip: Ipv4Addr::new(198, 51, 100, 1),
+                    transaction_id: 9,
+                    dst_port_num: 20000,
+                    wait_time_ms: 0,
+                })
+                .await
+                .unwrap();
+            assert!(!response.is_busy, "{requested}");
+            assert_eq!(runtime.binds.load(Ordering::Relaxed), bound, "{requested}");
+            server.stop().await;
+        }
     }
 }
