@@ -1,5 +1,4 @@
 import java.util.Properties
-import java.io.FileInputStream
 import groovy.json.JsonSlurper
 
 plugins {
@@ -44,6 +43,26 @@ val tauriVersionCode = if (tauriProperties.getProperty("tauri.android.versionNam
     major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
 }
 
+val releaseStoreFile = System.getenv("EASYTIER_ANDROID_KEYSTORE")
+val releaseStorePassword = System.getenv("EASYTIER_ANDROID_STORE_PASSWORD")
+val releaseKeyAlias = System.getenv("EASYTIER_ANDROID_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("EASYTIER_ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = listOf(
+    releaseStoreFile,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { !it.isNullOrBlank() }
+
+gradle.taskGraph.whenReady { graph ->
+    val requestsReleaseArtifact = graph.allTasks.any { task ->
+        task.project == project && task.name in listOf("assembleRelease", "bundleRelease", "packageRelease")
+    }
+    if (requestsReleaseArtifact && !hasReleaseSigning) {
+        throw GradleException("Release packaging requires all EASYTIER_ANDROID_* signing environment variables")
+    }
+}
+
 android {
     compileSdk = 34
     namespace = "com.kkrainbow.easytier"
@@ -57,16 +76,12 @@ android {
     }
     signingConfigs {
         create("release") {
-            val keystorePropertiesFile = rootProject.file("keystore.properties")
-            val keystoreProperties = Properties()
-            if (keystorePropertiesFile.exists()) {
-                keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+            if (hasReleaseSigning) {
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                storeFile = file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
             }
-
-            keyAlias = keystoreProperties["keyAlias"] as String
-            keyPassword = keystoreProperties["keyPassword"] as String
-            storeFile = file(keystoreProperties["storeFile"] as String)
-            storePassword = keystoreProperties["storePassword"] as String
         }
     }
     buildTypes {

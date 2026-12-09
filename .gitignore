@@ -42,6 +42,8 @@ easytier-web/config-generator/src/generated/
 
 easytier-gui/src-tauri/*.dll
 easytier-gui/src-tauri/*.sys
+easytier-gui/src-tauri/gen/android/keystore.properties
+easytier-gui/src-tauri/gen/android/app/*.jks
 /easytier-contrib/easytier-ohrs/dist/
 
 .direnv
