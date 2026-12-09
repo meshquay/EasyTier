@@ -15,5 +15,34 @@ pub const EASYTIER_VERSION: &str = git_version::git_version!(
     args = ["--abbrev=8", "--always", "--dirty=~"],
     prefix = concat!(env!("CARGO_PKG_VERSION"), "-"),
     suffix = env!("EASYTIER_COMMIT_DATE"),
-    fallback = env!("CARGO_PKG_VERSION")
+    // Without git: the same format from GIGA_SOURCE_COMMIT(_DATE), else the bare version.
+    fallback = env!("GIGA_VERSION_FALLBACK")
 );
+
+// The fallback's logic is in the build script; this runs its tests under `cargo test`.
+#[cfg(test)]
+#[path = "../../build/version.rs"]
+mod build_version;
+
+#[cfg(test)]
+mod tests {
+    use super::{EASYTIER_VERSION, build_version::fallback_version};
+
+    // A git build and the fallback give the same string for the same commit and date.
+    #[test]
+    fn a_git_build_has_the_build_version_fallback_format() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        if EASYTIER_VERSION == env!("GIGA_VERSION_FALLBACK") {
+            return; // Built without git: the fallback is the version.
+        }
+        let (commit, date) = EASYTIER_VERSION
+            .strip_prefix(pkg)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|rest| rest.rsplit_once('-'))
+            .unwrap_or_else(|| panic!("unexpected git build version {EASYTIER_VERSION}"));
+        assert_eq!(
+            fallback_version(pkg, Some(commit), Some(date)),
+            EASYTIER_VERSION
+        );
+    }
+}
