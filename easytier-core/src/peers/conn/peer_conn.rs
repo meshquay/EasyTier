@@ -466,11 +466,22 @@ impl PeerConn {
         self.origin == PeerConnectionOrigin::Attached
     }
 
+    pub(crate) fn is_udp_hole_punched(&self) -> bool {
+        self.origin == PeerConnectionOrigin::UdpHolePunch
+    }
+
     pub fn is_hole_punched(&self) -> bool {
         matches!(
             self.origin,
             PeerConnectionOrigin::TcpHolePunch | PeerConnectionOrigin::UdpHolePunch
         )
+    }
+
+    /// A hole-punched link can finish the handshake and then pass nothing, so it
+    /// carries data only after answering a ping. Other connections carry data
+    /// from the start.
+    pub fn carries_data(&self) -> bool {
+        !self.is_hole_punched() || self.latency_stats.get_latency_us::<u32>() > 0
     }
 
     fn max_ping_interval(&self) -> Duration {
@@ -1888,6 +1899,10 @@ mod tests {
                 "{origin:?}",
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
+            assert_eq!(conn.carries_data(), !is_hole_punched, "{origin:?}");
+
+            conn.latency_stats.record_latency(60_000);
+            assert!(conn.carries_data(), "{origin:?}");
         }
     }
 }
