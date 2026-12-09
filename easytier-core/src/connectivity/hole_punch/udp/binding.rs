@@ -166,12 +166,14 @@ where
             Some(peer_source.p2p_demand_notify()),
         );
 
+        let caller_gate: Weak<P> = Arc::downgrade(&peer_source);
         Self {
             server: UdpHolePunchRpcEndpoint::new(
                 stun_info,
                 transport_sink,
                 sym_punch_lock,
                 runtime,
+                caller_gate,
             ),
             client,
             peer_source,

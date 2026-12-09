@@ -84,6 +84,7 @@ use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, S
 use crate::proto::peer_rpc::{
     ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse, PeerIdentityType,
     PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
+    TrustedCredentialPubkey,
 };
 
 #[derive(Debug, Clone)]
@@ -195,6 +196,76 @@ fn random_peer_id() -> PeerId {
         if peer_id != 0 {
             return peer_id;
         }
+    }
+}
+
+/// Giga: a credential peer may hold direct links of any transport (TCP,
+/// FakeTCP, UDP, ...; dialed, accepted or hole-punched), and may use the
+/// direct connector and TCP hole punching, only when its credential carries
+/// this group. The name predates the UDP gate and is kept because admins issue
+/// credentials with it. Peers that are not credential peers (admins, shared
+/// nodes) are not restricted.
+pub const DIRECT_TCP_ENTITLEMENT_GROUP: &str = "easytier:direct-tcp";
+
+fn direct_tcp_entitlement_allowed(is_credential_peer: bool, groups: &[String]) -> bool {
+    !is_credential_peer
+        || groups
+            .iter()
+            .any(|group| group == DIRECT_TCP_ENTITLEMENT_GROUP)
+}
+
+/// An unknown (`None`) or expired credential never grants direct TCP.
+fn credential_has_direct_tcp_entitlement(
+    credential: Option<&TrustedCredentialPubkey>,
+    now_unix: i64,
+) -> bool {
+    credential.is_some_and(|credential| {
+        credential.expiry_unix > now_unix
+            && direct_tcp_entitlement_allowed(true, &credential.groups)
+    })
+}
+
+fn current_unix_time() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// Giga: the direct-TCP entitlement decision, as seen by the direct connector
+/// and the TCP hole-punch engine. Implemented by [`PeerManagerCore`].
+#[async_trait::async_trait]
+pub(crate) trait DirectTcpEntitlement: Send + Sync + 'static {
+    async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool;
+}
+
+#[async_trait::async_trait]
+impl DirectTcpEntitlement for PeerManagerCore {
+    async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::check_direct_tcp_entitlement(self, peer_id).await
+    }
+}
+
+/// Whether a credential peer's link of this origin needs
+/// [`DIRECT_TCP_ENTITLEMENT_GROUP`] before it is admitted.
+///
+/// Deny by default: every direct link does, whatever its transport (`tcp`,
+/// `udp`, every `faketcp_<driver>`, `ws`, `wg`, `quic`, and types added
+/// later), on links accepted by a listener, dialed by the direct connector or
+/// punched by either hole-punch engine. Giga's 2.6.3 fork gated only `tcp`;
+/// a reviewer found a credential without the group could still join over UDP.
+/// Relayed traffic is not a link and is not admitted here.
+///
+/// Not gated: links this node dialed because the operator configured them
+/// (manual connectors; the accepting side still checks), and in-process
+/// attached ring links.
+pub(crate) fn link_requires_direct_tcp_entitlement(origin: PeerConnectionOrigin) -> bool {
+    match origin {
+        PeerConnectionOrigin::Manual | PeerConnectionOrigin::Attached => false,
+        PeerConnectionOrigin::Direct
+        | PeerConnectionOrigin::Listener
+        | PeerConnectionOrigin::TcpHolePunch
+        | PeerConnectionOrigin::UdpHolePunch => true,
     }
 }
 
@@ -1096,6 +1167,7 @@ impl PeerManagerCore {
         let peer_connection_admission = PeerConnectionAdmission::new(
             my_peer_id,
             context.clone(),
+            core_context.credential_manager(),
             peers.clone(),
             foreign_network_client.clone(),
             foreign_network_manager.clone(),
@@ -1611,6 +1683,109 @@ impl PeerManagerCore {
         }
     }
 
+    /// Giga: whether `peer_id` may use direct links with this node (direct
+    /// connector, TCP hole punching, direct links of any transport).
+    ///
+    /// Peers that are not credential peers are allowed. That includes a peer
+    /// id this node knows nothing about yet (no connection, no route entry),
+    /// so RPC gates must not rely on this alone for unknown callers; the link
+    /// admission check in `ensure_direct_tcp_admission` is the binding one.
+    ///
+    /// A credential peer needs [`DIRECT_TCP_ENTITLEMENT_GROUP`] among its
+    /// route groups and, when its public key is known, a credential for that
+    /// key that is still trusted and unexpired. Unknown, revoked and expired
+    /// credentials are denied.
+    pub async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
+        let route_info = self.route.get_peer_info(peer_id).await;
+        let is_credential_peer = matches!(
+            self.peers.get_peer_identity_type(peer_id),
+            Some(PeerIdentityType::Credential)
+        ) || route_info
+            .as_ref()
+            .and_then(|info| info.feature_flag.as_ref())
+            .is_some_and(|flags| flags.is_credential_peer);
+        if !is_credential_peer {
+            return true;
+        }
+
+        let groups = self.route.get_peer_groups(peer_id);
+        if !direct_tcp_entitlement_allowed(true, groups.as_ref()) {
+            return false;
+        }
+
+        let public_key = self.peers.get_peer_public_key(peer_id).or_else(|| {
+            route_info
+                .map(|info| info.noise_static_pubkey)
+                .filter(|key| !key.is_empty())
+        });
+        match public_key {
+            Some(public_key) => {
+                let credential = self
+                    .peer_connection_admission
+                    .local_credential_by_pubkey(&public_key)
+                    .await;
+                credential.is_some_and(|credential| credential.expiry_unix > current_unix_time())
+            }
+            None => true,
+        }
+    }
+
+    /// Giga: the hole-punch form of [`Self::check_direct_tcp_entitlement`],
+    /// for the caller of a TCP, FakeTCP or UDP hole-punch RPC and for the
+    /// target of a punch.
+    ///
+    /// The caller id of a peer RPC is written by the sender, so a made-up id
+    /// must not pass for "not a credential peer". Here an id is refused
+    /// unless this node knows the peer through a direct link or a route
+    /// entry, and a credential peer is refused when this node cannot see its
+    /// key. A known peer that is not a credential peer (an admin) is allowed;
+    /// a known credential peer needs the entitlement as in
+    /// `check_direct_tcp_entitlement`. This node's own id is refused.
+    ///
+    /// A caller that forges the id of another known, entitled peer still
+    /// passes; link admission (`ensure_direct_tcp_admission`, bound to the
+    /// Noise handshake key) is the binding check.
+    pub async fn check_hole_punch_entitlement(&self, peer_id: PeerId) -> bool {
+        if peer_id == self.my_peer_id {
+            return false;
+        }
+        let route_info = self.route.get_peer_info(peer_id).await;
+        let directly_linked = self.peers.get_peer_by_id(peer_id).is_some();
+        if route_info.is_none() && !directly_linked {
+            return false;
+        }
+        let is_credential_peer = matches!(
+            self.peers.get_peer_identity_type(peer_id),
+            Some(PeerIdentityType::Credential)
+        ) || route_info
+            .as_ref()
+            .and_then(|info| info.feature_flag.as_ref())
+            .is_some_and(|flags| flags.is_credential_peer);
+        if is_credential_peer {
+            let key_known = self.peers.get_peer_public_key(peer_id).is_some()
+                || route_info
+                    .as_ref()
+                    .is_some_and(|info| !info.noise_static_pubkey.is_empty());
+            if !key_known {
+                return false;
+            }
+        }
+        self.check_direct_tcp_entitlement(peer_id).await
+    }
+
+    /// Giga: whether the credential behind Noise static key `peer_pubkey` in
+    /// `network_name` (this node's network or a foreign network it serves)
+    /// grants direct TCP. This is the check applied when a link is admitted.
+    pub async fn check_direct_tcp_entitlement_by_pubkey(
+        &self,
+        network_name: &str,
+        peer_pubkey: &[u8],
+    ) -> bool {
+        self.peer_connection_admission
+            .credential_pubkey_has_direct_tcp_entitlement(network_name, peer_pubkey)
+            .await
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1986,6 +2161,7 @@ pub(crate) async fn close_peer_conn(
 pub(crate) struct PeerConnectionAdmission {
     my_peer_id: PeerId,
     context: ArcPeerContext,
+    credentials: Arc<CredentialManager>,
     peers: Arc<PeerMap>,
     foreign_network_client: Arc<ForeignNetworkClient>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
@@ -1995,9 +2171,11 @@ pub(crate) struct PeerConnectionAdmission {
 }
 
 impl PeerConnectionAdmission {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         my_peer_id: PeerId,
         context: ArcPeerContext,
+        credentials: Arc<CredentialManager>,
         peers: Arc<PeerMap>,
         foreign_network_client: Arc<ForeignNetworkClient>,
         foreign_network_manager: Arc<ForeignNetworkManager>,
@@ -2007,6 +2185,7 @@ impl PeerConnectionAdmission {
         Self {
             my_peer_id,
             context,
+            credentials,
             peers,
             foreign_network_client,
             foreign_network_manager,
@@ -2041,6 +2220,7 @@ impl PeerConnectionAdmission {
                 "attached ring peer must belong to the local network".to_string(),
             ));
         }
+        self.ensure_direct_tcp_admission(&peer, origin).await?;
         if is_local_network {
             let local_secure_mode = self
                 .context
@@ -2065,6 +2245,74 @@ impl PeerConnectionAdmission {
     fn release_reserved_peer_id(&self, network_name: &str) {
         self.reserved_my_peer_id_map.remove(network_name);
         shrink_dashmap(&self.reserved_my_peer_id_map, None);
+    }
+
+    /// The trusted credential for `pubkey` in this node's network: this node's
+    /// own credentials first, then those learned from admin nodes' routes.
+    async fn local_credential_by_pubkey(&self, pubkey: &[u8]) -> Option<TrustedCredentialPubkey> {
+        if let Some(credential) = self.credentials.get_trusted_credential_by_pubkey(pubkey) {
+            return Some(credential);
+        }
+        self.peers.get_credential_info_by_pubkey(pubkey).await
+    }
+
+    async fn credential_pubkey_has_direct_tcp_entitlement(
+        &self,
+        network_name: &str,
+        peer_pubkey: &[u8],
+    ) -> bool {
+        let credential = if network_name == self.context.network_name() {
+            self.local_credential_by_pubkey(peer_pubkey).await
+        } else {
+            self.foreign_network_manager
+                .get_existing_credential_info_by_pubkey(network_name, peer_pubkey)
+                .await
+        };
+        credential_has_direct_tcp_entitlement(credential.as_ref(), current_unix_time())
+    }
+
+    /// Giga: refuse a direct link (any transport) from a credential peer whose
+    /// credential (looked up by the Noise static key proven in the handshake)
+    /// does not carry [`DIRECT_TCP_ENTITLEMENT_GROUP`]. This check is bound to
+    /// the handshake, unlike the caller id the RPC-level gates see.
+    async fn ensure_direct_tcp_admission(
+        &self,
+        conn: &PeerConn,
+        origin: PeerConnectionOrigin,
+    ) -> Result<(), Error> {
+        if !matches!(conn.get_peer_identity_type(), PeerIdentityType::Credential) {
+            return Ok(());
+        }
+        let conn_info = conn.get_conn_info();
+        let tunnel_type = conn_info
+            .tunnel
+            .as_ref()
+            .map(|info| info.tunnel_type.as_str())
+            .unwrap_or_default();
+        if !link_requires_direct_tcp_entitlement(origin) {
+            return Ok(());
+        }
+        let network_name = conn.get_network_identity().network_name;
+        if self
+            .credential_pubkey_has_direct_tcp_entitlement(
+                &network_name,
+                &conn_info.noise_remote_static_pubkey,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        tracing::warn!(
+            peer_id = conn.get_peer_id(),
+            network_name = %network_name,
+            tunnel_type,
+            ?origin,
+            required_group = DIRECT_TCP_ENTITLEMENT_GROUP,
+            "direct link refused: credential lacks the entitlement"
+        );
+        Err(Error::SecretKeyError(
+            "direct TCP entitlement denied".to_string(),
+        ))
     }
 
     #[tracing::instrument(ret, skip(self, tunnel))]
@@ -2153,6 +2401,11 @@ impl PeerConnectionAdmission {
             return Err(Error::SecretKeyError(
                 "private mode is turned on, foreign network secret mismatch".to_string(),
             ));
+        }
+
+        if let Err(err) = self.ensure_direct_tcp_admission(&conn, origin).await {
+            self.release_reserved_peer_id(&peer_network_name);
+            return Err(err);
         }
 
         let add_peer_ret = if is_local_network {
@@ -4981,5 +5234,753 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+}
+
+/// Giga: direct-TCP entitlement (re-implements the 2.6.3 checks of Giga
+/// commit ae2f368 in `peer_manager.rs`).
+#[cfg(test)]
+pub(crate) mod direct_tcp_entitlement_tests {
+    use std::{sync::Arc, time::Duration};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    use super::*;
+    use crate::{
+        config::{CoreConfig, NodeConfig},
+        host::packet::host_packet_channel,
+        proto::common::{SecureModeConfig, TunnelInfo},
+        tunnel::{SplitTunnel, ring::create_ring_tunnel_pair},
+    };
+
+    const NETWORK: &str = "direct-tcp-net";
+
+    fn credential(groups: &[&str], expiry_unix: i64) -> TrustedCredentialPubkey {
+        TrustedCredentialPubkey {
+            pubkey: vec![1; 32],
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            allow_relay: false,
+            expiry_unix,
+            allowed_proxy_cidrs: Vec::new(),
+            reusable: Some(true),
+        }
+    }
+
+    /// Admins issue credentials with this group; the name is a contract.
+    #[test]
+    fn direct_tcp_entitlement_group_name_is_stable() {
+        assert_eq!(DIRECT_TCP_ENTITLEMENT_GROUP, "easytier:direct-tcp");
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_allows_non_credential_peers_without_group() {
+        assert!(direct_tcp_entitlement_allowed(false, &[]));
+        assert!(direct_tcp_entitlement_allowed(
+            false,
+            &["ordinary".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_requires_group_for_credential_peers() {
+        assert!(!direct_tcp_entitlement_allowed(true, &[]));
+        assert!(!direct_tcp_entitlement_allowed(
+            true,
+            &["ordinary".to_owned()]
+        ));
+        assert!(direct_tcp_entitlement_allowed(
+            true,
+            &[
+                "ordinary".to_owned(),
+                DIRECT_TCP_ENTITLEMENT_GROUP.to_owned()
+            ]
+        ));
+    }
+
+    #[test]
+    fn direct_tcp_entitlement_reads_credential_metadata_groups_and_expiry() {
+        let now = 1_000;
+        assert!(!credential_has_direct_tcp_entitlement(None, now));
+        assert!(!credential_has_direct_tcp_entitlement(
+            Some(&credential(&["ordinary"], i64::MAX)),
+            now
+        ));
+        assert!(credential_has_direct_tcp_entitlement(
+            Some(&credential(&[DIRECT_TCP_ENTITLEMENT_GROUP], i64::MAX)),
+            now
+        ));
+        assert!(!credential_has_direct_tcp_entitlement(
+            Some(&credential(&[DIRECT_TCP_ENTITLEMENT_GROUP], now)),
+            now
+        ));
+        assert!(!credential_has_direct_tcp_entitlement(
+            Some(&credential(&[DIRECT_TCP_ENTITLEMENT_GROUP], now - 1)),
+            now
+        ));
+    }
+
+    #[test]
+    fn entitlement_rule_gates_every_direct_origin() {
+        for origin in [
+            PeerConnectionOrigin::Listener,
+            PeerConnectionOrigin::Direct,
+            PeerConnectionOrigin::TcpHolePunch,
+            PeerConnectionOrigin::UdpHolePunch,
+        ] {
+            assert!(
+                link_requires_direct_tcp_entitlement(origin),
+                "{origin:?} must be gated"
+            );
+        }
+        for origin in [PeerConnectionOrigin::Manual, PeerConnectionOrigin::Attached] {
+            assert!(
+                !link_requires_direct_tcp_entitlement(origin),
+                "{origin:?} must not be gated"
+            );
+        }
+    }
+
+    struct TypedTunnel {
+        inner: Box<dyn Tunnel>,
+        tunnel_type: &'static str,
+    }
+
+    impl Tunnel for TypedTunnel {
+        fn split(&self) -> SplitTunnel {
+            self.inner.split()
+        }
+
+        fn info(&self) -> Option<TunnelInfo> {
+            let mut info = self.inner.info().unwrap_or_default();
+            info.tunnel_type = self.tunnel_type.to_owned();
+            Some(info)
+        }
+    }
+
+    fn secure_mode(private: &StaticSecret) -> SecureModeConfig {
+        SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(PublicKey::from(private).as_bytes())),
+        }
+    }
+
+    fn runtime(network_secret: Option<&str>, private: &StaticSecret) -> PeerRuntimeConfig {
+        PeerRuntimeConfig {
+            core: CoreConfig {
+                node: NodeConfig {
+                    peer_id: None,
+                    network_name: NETWORK.to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            network_identity: NetworkIdentity {
+                network_name: NETWORK.to_owned(),
+                network_secret: network_secret.map(str::to_owned),
+                network_secret_digest: None,
+            },
+            stun_info: StunInfo::default(),
+            feature_flags: PeerFeatureFlag::default(),
+            secure_mode: Some(secure_mode(private)),
+            host_routing: HostRoutingPolicy::default(),
+        }
+    }
+
+    async fn start(runtime: PeerRuntimeConfig) -> Arc<PeerManagerCore> {
+        let (sender, _receiver) = host_packet_channel();
+        let core = Arc::new(
+            PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), sender)
+                .unwrap(),
+        );
+        core.run().await.unwrap();
+        core
+    }
+
+    pub(crate) async fn start_admin(key: u8) -> Arc<PeerManagerCore> {
+        start(runtime(Some("secret"), &StaticSecret::from([key; 32]))).await
+    }
+
+    /// Issues a credential on `admin` and starts a credential node using it.
+    pub(crate) async fn start_credential_node(
+        admin: &PeerManagerCore,
+        groups: &[&str],
+    ) -> (Arc<PeerManagerCore>, String) {
+        let generated = admin.credential_manager().generate_credential(
+            groups.iter().map(|group| (*group).to_owned()).collect(),
+            false,
+            Vec::new(),
+            Duration::from_secs(3600),
+        );
+        let private_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(&generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let node = start(runtime(None, &StaticSecret::from(private_bytes))).await;
+        assert!(node.context.feature_flags().is_credential_peer);
+        (node, generated.credential_id)
+    }
+
+    /// Connects `client` to `server` over a ring tunnel labelled `tunnel_type`
+    /// and returns the server-side then client-side admission results.
+    pub(crate) async fn connect(
+        client: &PeerManagerCore,
+        client_origin: PeerConnectionOrigin,
+        server: &PeerManagerCore,
+        server_origin: PeerConnectionOrigin,
+        tunnel_type: &'static str,
+    ) -> (Result<(), Error>, Result<(), Error>) {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let client_tunnel = Box::new(TypedTunnel {
+            inner: client_tunnel,
+            tunnel_type,
+        });
+        let server_tunnel = Box::new(TypedTunnel {
+            inner: server_tunnel,
+            tunnel_type,
+        });
+        let (client_result, server_result) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                client.add_client_tunnel_with_peer_id_hint(client_tunnel, client_origin, None),
+                server.add_tunnel_as_server_with_origin(server_tunnel, server_origin),
+            )
+        })
+        .await
+        .expect("admission must finish");
+        (server_result.map(|_| ()), client_result.map(|_| ()))
+    }
+
+    fn assert_entitlement_denied(result: Result<(), Error>, label: &str) {
+        let error = result.expect_err(label);
+        assert!(
+            format!("{error:?}").contains("direct TCP entitlement denied"),
+            "{label}: unexpected error {error:?}"
+        );
+    }
+
+    /// Every transport label the tree produces, plus one it does not yet.
+    const LINK_TYPES: [&str; 9] = [
+        "tcp",
+        "udp",
+        "faketcp_windivert",
+        "faketcp_pnet",
+        "faketcp_linux_bpf",
+        "ws",
+        "wg",
+        "quic",
+        "some-future-transport",
+    ];
+
+    #[tokio::test]
+    async fn admission_refuses_unentitled_credential_on_every_link_type() {
+        let admin = start_admin(1).await;
+        for tunnel_type in LINK_TYPES {
+            let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+            let (server, _) = connect(
+                &node,
+                PeerConnectionOrigin::Manual,
+                &admin,
+                PeerConnectionOrigin::Listener,
+                tunnel_type,
+            )
+            .await;
+            assert_entitlement_denied(server, tunnel_type);
+            assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+        }
+
+        // A punched link is gated whatever its transport label says.
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (server, _) = connect(
+            &node,
+            PeerConnectionOrigin::TcpHolePunch,
+            &admin,
+            PeerConnectionOrigin::TcpHolePunch,
+            "unlabelled",
+        )
+        .await;
+        assert_entitlement_denied(server, "TCP hole-punched link");
+        node.clear_resources().await;
+
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (server, _) = connect(
+            &node,
+            PeerConnectionOrigin::UdpHolePunch,
+            &admin,
+            PeerConnectionOrigin::UdpHolePunch,
+            "udp",
+        )
+        .await;
+        assert_entitlement_denied(server, "UDP hole-punched link");
+        node.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn admission_accepts_entitled_credential_on_every_link_type() {
+        let admin = start_admin(2).await;
+        for tunnel_type in LINK_TYPES {
+            let (node, _) =
+                start_credential_node(&admin, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+            let (server, client) = connect(
+                &node,
+                PeerConnectionOrigin::Manual,
+                &admin,
+                PeerConnectionOrigin::Listener,
+                tunnel_type,
+            )
+            .await;
+            server.expect(tunnel_type);
+            client.expect(tunnel_type);
+            assert!(admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+        }
+
+        // Admins are not credential peers and are never gated.
+        let other_admin = start_admin(3).await;
+        let (server, _) = connect(
+            &other_admin,
+            PeerConnectionOrigin::Direct,
+            &admin,
+            PeerConnectionOrigin::Listener,
+            "tcp",
+        )
+        .await;
+        server.unwrap();
+        other_admin.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn admission_refuses_revoked_credential_on_tcp_link() {
+        let admin = start_admin(4).await;
+        let (node, credential_id) =
+            start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        assert!(
+            admin
+                .credential_manager()
+                .revoke_credential(&credential_id)
+                .unwrap()
+        );
+        assert!(
+            !admin
+                .check_direct_tcp_entitlement_by_pubkey(
+                    NETWORK,
+                    node.context
+                        .secure_mode()
+                        .and_then(|mode| mode.local_public_key)
+                        .map(|key| BASE64_STANDARD.decode(key).unwrap())
+                        .unwrap()
+                        .as_slice()
+                )
+                .await
+        );
+        let (server, _) = connect(
+            &node,
+            PeerConnectionOrigin::Manual,
+            &admin,
+            PeerConnectionOrigin::Listener,
+            "tcp",
+        )
+        .await;
+        assert!(server.is_err(), "revoked credential must not be admitted");
+        assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+        node.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn dialing_side_refuses_unentitled_credential_on_direct_links() {
+        let admin = start_admin(5).await;
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (_, client) = connect(
+            &admin,
+            PeerConnectionOrigin::Direct,
+            &node,
+            PeerConnectionOrigin::Listener,
+            "tcp",
+        )
+        .await;
+        assert_entitlement_denied(client, "admin dialing an unentitled credential");
+        assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+        node.clear_resources().await;
+
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (_, client) = connect(
+            &admin,
+            PeerConnectionOrigin::Direct,
+            &node,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        assert_entitlement_denied(client, "admin dialing an unentitled credential over UDP");
+        node.clear_resources().await;
+
+        // Links the operator configured are not gated on the dialing side.
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (_, client) = connect(
+            &admin,
+            PeerConnectionOrigin::Manual,
+            &node,
+            PeerConnectionOrigin::Listener,
+            "tcp",
+        )
+        .await;
+        client.expect("manual link");
+        node.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    pub(crate) async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    #[tokio::test]
+    async fn check_direct_tcp_entitlement_follows_credential_groups() {
+        let admin = start_admin(6).await;
+        let (entitled, _) =
+            start_credential_node(&admin, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        let (unentitled, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let other_admin = start_admin(7).await;
+        // An unentitled credential cannot hold any gated link, so all three
+        // use ungated in-process attached links.
+        for (node, label) in [
+            (&entitled, "entitled credential"),
+            (&unentitled, "unentitled credential"),
+            (&other_admin, "admin"),
+        ] {
+            let (server, _) = connect(
+                node,
+                PeerConnectionOrigin::Attached,
+                &admin,
+                PeerConnectionOrigin::Attached,
+                "ring",
+            )
+            .await;
+            server.expect(label);
+        }
+
+        wait_until("the entitled credential's groups", || {
+            let admin = admin.clone();
+            let peer_id = entitled.my_peer_id();
+            async move { admin.check_direct_tcp_entitlement(peer_id).await }
+        })
+        .await;
+        wait_until("the unentitled credential's groups", || {
+            let groups = admin.get_route().get_peer_groups(unentitled.my_peer_id());
+            async move { groups.iter().any(|group| group == "ordinary") }
+        })
+        .await;
+        assert!(
+            !admin
+                .check_direct_tcp_entitlement(unentitled.my_peer_id())
+                .await
+        );
+        assert!(
+            admin
+                .check_direct_tcp_entitlement(other_admin.my_peer_id())
+                .await
+        );
+
+        for node in [entitled, unentitled, other_admin] {
+            node.clear_resources().await;
+        }
+        admin.clear_resources().await;
+    }
+
+    /// The labels a FakeTCP hole-punched link carries (`faketcp_<driver>`).
+    const FAKETCP_LINK_TYPES: [&str; 3] =
+        ["faketcp_windivert", "faketcp_pnet", "faketcp_linux_bpf"];
+
+    /// FakeTCP port, S4: a FakeTCP-punched link (origin `TcpHolePunch`,
+    /// type `faketcp_<driver>`) from a credential without the group, or with
+    /// a revoked credential that had it, is refused at admission. The gate
+    /// keys on the link's origin and the handshake key, not on its type.
+    #[tokio::test]
+    async fn admission_refuses_faketcp_punched_link_without_group_or_when_revoked() {
+        let admin = start_admin(51).await;
+        for tunnel_type in FAKETCP_LINK_TYPES {
+            let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+            let (server, _) = connect(
+                &node,
+                PeerConnectionOrigin::TcpHolePunch,
+                &admin,
+                PeerConnectionOrigin::TcpHolePunch,
+                tunnel_type,
+            )
+            .await;
+            assert_entitlement_denied(server, tunnel_type);
+            assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+
+            let (node, credential_id) =
+                start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+            assert!(
+                admin
+                    .credential_manager()
+                    .revoke_credential(&credential_id)
+                    .unwrap()
+            );
+            admin.notify_credential_changed();
+            let (server, _) = connect(
+                &node,
+                PeerConnectionOrigin::TcpHolePunch,
+                &admin,
+                PeerConnectionOrigin::TcpHolePunch,
+                tunnel_type,
+            )
+            .await;
+            assert!(
+                server.is_err(),
+                "{tunnel_type}: revoked credential admitted"
+            );
+            assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+        }
+
+        // The entitled case is admitted, so the refusals above are the gate.
+        let (node, _) = start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        let (server, client) = connect(
+            &node,
+            PeerConnectionOrigin::TcpHolePunch,
+            &admin,
+            PeerConnectionOrigin::TcpHolePunch,
+            "faketcp_windivert",
+        )
+        .await;
+        server.expect("entitled FakeTCP-punched link");
+        client.expect("entitled FakeTCP-punched link");
+        node.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    /// FakeTCP port, S8: revoking a credential closes its existing
+    /// FakeTCP-punched link the same way it closes a UDP-punched one. The
+    /// credential GC routine (`close_untrusted_credential_peers`, every
+    /// second) closes the peer by its handshake key, whatever the transport.
+    #[tokio::test]
+    async fn revoking_a_credential_closes_its_faketcp_link_like_a_udp_link() {
+        let admin = start_admin(52).await;
+        let mut nodes = Vec::new();
+        for (origin, tunnel_type) in [
+            (PeerConnectionOrigin::TcpHolePunch, "faketcp_windivert"),
+            (PeerConnectionOrigin::UdpHolePunch, "udp"),
+        ] {
+            let (node, credential_id) =
+                start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+            let (server, client) = connect(&node, origin, &admin, origin, tunnel_type).await;
+            server.expect(tunnel_type);
+            client.expect(tunnel_type);
+            assert!(admin.get_peer_map().has_peer(node.my_peer_id()));
+            nodes.push((node, credential_id, tunnel_type));
+        }
+
+        for (node, credential_id, tunnel_type) in &nodes {
+            assert!(
+                admin
+                    .credential_manager()
+                    .revoke_credential(credential_id)
+                    .unwrap()
+            );
+            admin.notify_credential_changed();
+            let node_id = node.my_peer_id();
+            wait_until(tunnel_type, || {
+                let admin = admin.clone();
+                async move { !admin.get_peer_map().has_peer(node_id) }
+            })
+            .await;
+        }
+
+        for (node, _, _) in nodes {
+            node.clear_resources().await;
+        }
+        admin.clear_resources().await;
+    }
+}
+
+/// Giga 89537c2: a latency-first packet to a directly connected peer takes the
+/// least-cost gateway. The fix itself is upstream (#2358, `send_msg_internal`);
+/// its test was not carried into 2.7.1.
+#[cfg(test)]
+mod latency_first_gateway_tests {
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+
+    use super::*;
+    use crate::{
+        config::{CoreConfig, NodeConfig},
+        host::packet::host_packet_channel,
+        peers::route::{NextHopPolicy, RouteCostCalculatorInterface},
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+
+    const NETWORK: &str = "latency-first-net";
+
+    struct TestCostCalculator {
+        costs: HashMap<(PeerId, PeerId), i32>,
+    }
+
+    impl RouteCostCalculatorInterface for TestCostCalculator {
+        fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+            self.costs
+                .get(&(src, dst))
+                .or_else(|| self.costs.get(&(dst, src)))
+                .copied()
+                .unwrap_or(1)
+        }
+    }
+
+    async fn start_core() -> Arc<PeerManagerCore> {
+        let runtime = PeerRuntimeConfig {
+            core: CoreConfig {
+                node: NodeConfig {
+                    peer_id: None,
+                    network_name: NETWORK.to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            network_identity: NetworkIdentity {
+                network_name: NETWORK.to_owned(),
+                network_secret: Some("secret".to_owned()),
+                network_secret_digest: None,
+            },
+            stun_info: StunInfo::default(),
+            feature_flags: PeerFeatureFlag::default(),
+            secure_mode: None,
+            host_routing: HostRoutingPolicy::default(),
+        };
+        let (sender, _receiver) = host_packet_channel();
+        let core = Arc::new(
+            PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), sender)
+                .unwrap(),
+        );
+        core.run().await.unwrap();
+        core
+    }
+
+    async fn link(client: &PeerManagerCore, server: &PeerManagerCore) {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let (client_result, server_result) = tokio::join!(
+            client.add_client_tunnel(client_tunnel),
+            server.add_tunnel_as_server(server_tunnel),
+        );
+        client_result.unwrap();
+        server_result.unwrap();
+    }
+
+    async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    fn forwarded(core: &PeerManagerCore, metric: MetricName) -> u64 {
+        let labels = LabelSet::new().with_label_type(LabelType::NetworkName(NETWORK.to_owned()));
+        core.stats_manager()
+            .get_metric(metric, &labels)
+            .map(|metric| metric.value)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn send_msg_internal_uses_latency_first_gateway_for_direct_peer() {
+        let a = start_core().await;
+        let b = start_core().await;
+        let c = start_core().await;
+        link(&a, &b).await;
+        link(&b, &c).await;
+        link(&a, &c).await;
+        let (a_id, b_id, c_id) = (a.my_peer_id(), b.my_peer_id(), c.my_peer_id());
+        wait_until("A to learn the link B-C", || {
+            let a = a.clone();
+            async move {
+                a.get_route()
+                    .get_next_hop_with_policy(c_id, NextHopPolicy::LeastHop)
+                    .await
+                    == Some(c_id)
+                    && a.get_route().get_next_hop(b_id).await == Some(b_id)
+                    && a.get_route()
+                        .list_routes()
+                        .await
+                        .iter()
+                        .any(|route| route.peer_id == c_id)
+            }
+        })
+        .await;
+
+        a.get_route()
+            .set_route_cost_fn(Box::new(TestCostCalculator {
+                costs: HashMap::from([((a_id, c_id), 100), ((a_id, b_id), 1), ((b_id, c_id), 1)]),
+            }))
+            .await;
+        wait_until("A's least-cost hop to C to be B", || {
+            let a = a.clone();
+            async move {
+                a.get_route()
+                    .get_next_hop_with_policy(c_id, NextHopPolicy::LeastCost)
+                    .await
+                    == Some(b_id)
+            }
+        })
+        .await;
+        assert!(
+            a.get_peer_map().has_peer(c_id),
+            "C stays a direct peer of A"
+        );
+
+        let bytes_before = forwarded(&b, MetricName::TrafficBytesForwarded);
+        let packets_before = forwarded(&b, MetricName::TrafficPacketsForwarded);
+        let mut packet = ZCPacket::new_with_payload(b"latency-first");
+        packet.fill_peer_manager_hdr(a_id, c_id, PacketType::Data as u8);
+        packet
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_latency_first(true);
+
+        send_msg_internal(
+            &a.peers,
+            &a.foreign_network_client,
+            &a.relay_peer_map,
+            None,
+            packet,
+            c_id,
+            false,
+        )
+        .await
+        .unwrap();
+
+        wait_until("B to forward the latency-first packet", || {
+            let b = b.clone();
+            async move {
+                forwarded(&b, MetricName::TrafficBytesForwarded) > bytes_before
+                    && forwarded(&b, MetricName::TrafficPacketsForwarded) > packets_before
+            }
+        })
+        .await;
+
+        for core in [a, b, c] {
+            core.clear_resources().await;
+        }
     }
 }
