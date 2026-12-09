@@ -25,10 +25,12 @@ where
         request: PatchConfigRequest,
     ) -> rpc_types::error::Result<PatchConfigResponse> {
         let instance = self.instance(request.instance.as_ref())?;
-        if let Some(patch) = request.patch {
+        let Some(patch) = request.patch else {
+            return Ok(PatchConfigResponse::default());
+        };
+        let receipt =
             apply_config_patch(&instance, patch, self.config_patch_persistence.as_deref()).await?;
-        }
-        Ok(PatchConfigResponse::default())
+        Ok(receipt.into())
     }
 
     async fn get_config(

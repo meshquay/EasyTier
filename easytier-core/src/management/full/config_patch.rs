@@ -2,11 +2,12 @@ use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context as _;
 use easytier_proto::api::config::{
-    self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
-    PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
+    self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, PatchConfigResponse,
+    Patchable, PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
 };
 use easytier_proto::common::FlagsPatch;
 use optionize::Optionized as _;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     config::{
@@ -23,11 +24,75 @@ pub trait ConfigPatchPersistence: Send + Sync {
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()>;
 }
 
+/// Receipt of one config patch (Giga). The ACL fields always describe the ACL
+/// that is in effect when the patch returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigPatchReceipt {
+    /// The patch changed the configuration. False for a stale or repeated ACL
+    /// revision and for a rejected ACL.
+    pub applied: bool,
+    pub acl_requested_revision: u64,
+    pub acl_applied_revision: u64,
+    pub acl_sha256: String,
+    /// The requested ACL was rejected; the previous ACL stays in effect.
+    pub acl_rolled_back: bool,
+}
+
+impl From<ConfigPatchReceipt> for PatchConfigResponse {
+    fn from(receipt: ConfigPatchReceipt) -> Self {
+        Self {
+            applied: receipt.applied,
+            acl_requested_revision: receipt.acl_requested_revision,
+            acl_applied_revision: receipt.acl_applied_revision,
+            acl_sha256: receipt.acl_sha256,
+            acl_rolled_back: receipt.acl_rolled_back,
+        }
+    }
+}
+
+/// ACL revisions are stored in the TOML configuration, whose integers are
+/// signed 64-bit.
+const MAX_ACL_REVISION: u64 = i64::MAX as u64;
+
+/// True when the patch carries nothing but its ACL section. An ACL patch is
+/// applied on its own so its receipt describes exactly one change.
+fn is_acl_only_patch(patch: &InstanceConfigPatch) -> bool {
+    let mut rest = patch.clone();
+    rest.acl = None;
+    rest == InstanceConfigPatch::default()
+}
+
+/// Lowercase hex SHA-256 of the ACL, TCP whitelist and UDP whitelist in
+/// effect (same input format as Giga 2.6.3).
+pub(crate) fn acl_config_hash(config: &TomlConfig) -> String {
+    let payload = format!(
+        "{:?}|{:?}|{:?}",
+        config.get_acl(),
+        config.get_tcp_whitelist(),
+        config.get_udp_whitelist()
+    );
+    let digest = Sha256::digest(payload.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn applied_acl_revision(config: &TomlConfig) -> u64 {
+    config.get_acl_revision().unwrap_or(0)
+}
+
+fn current_acl_receipt(config: &TomlConfig) -> ConfigPatchReceipt {
+    ConfigPatchReceipt {
+        applied: true,
+        acl_applied_revision: applied_acl_revision(config),
+        acl_sha256: acl_config_hash(config),
+        ..Default::default()
+    }
+}
+
 pub async fn apply_config_patch<H>(
     instance: &Arc<CoreInstance<H>>,
     patch: InstanceConfigPatch,
     persistence: Option<&dyn ConfigPatchPersistence>,
-) -> anyhow::Result<()>
+) -> anyhow::Result<ConfigPatchReceipt>
 where
     H: CoreInstanceHost,
 {
@@ -39,6 +104,12 @@ where
     let config = instance
         .toml_config()
         .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
+    if patch.acl.is_some() {
+        if !is_acl_only_patch(&patch) {
+            anyhow::bail!("ACL patch must not be mixed with other config patch sections");
+        }
+        return apply_acl_patch(instance, &config, patch, persistence).await;
+    }
     let candidate = config.detached_snapshot();
     let parsed_prefix =
         parse_ipv6_public_addr_prefix_patch(patch.ipv6_public_addr_prefix.as_deref())?;
@@ -70,10 +141,6 @@ where
                 )
                 .await?;
         }
-
-        let result = patch_acl(&candidate, patch.acl);
-        validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
-        result?;
 
         let result = patch_proxy_networks(&candidate, patch.proxy_networks);
         validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
@@ -255,7 +322,112 @@ where
     }
     #[cfg(not(feature = "public-ipv6-provider"))]
     let _ = provider_config_changed;
-    Ok(())
+    Ok(current_acl_receipt(&config))
+}
+
+/// Applies an ACL-only patch with Giga's revision contract (Giga ae2f368,
+/// 2.6.3 `InstanceConfigPatcher::patch_acl`):
+///
+/// - the revision must be newer than the applied one; an equal or older
+///   revision changes nothing and reports the applied revision (idempotent
+///   repeat, stale reject);
+/// - an ACL that does not build or validate changes nothing and reports a
+///   rollback;
+/// - the applied revision is written with the ACL in the same durable
+///   configuration write, so a restart cannot accept an older patch.
+async fn apply_acl_patch<H>(
+    instance: &Arc<CoreInstance<H>>,
+    config: &TomlConfig,
+    patch: InstanceConfigPatch,
+    persistence: Option<&dyn ConfigPatchPersistence>,
+) -> anyhow::Result<ConfigPatchReceipt>
+where
+    H: CoreInstanceHost,
+{
+    let acl_patch = patch.acl.clone().expect("caller checked the ACL section");
+    let current_revision = applied_acl_revision(config);
+    let requested_revision = match acl_patch.revision {
+        Some(revision) => revision,
+        None => current_revision.saturating_add(1),
+    };
+    if requested_revision > MAX_ACL_REVISION {
+        anyhow::bail!(
+            "ACL revision {requested_revision} exceeds the supported maximum {MAX_ACL_REVISION}"
+        );
+    }
+    let unchanged = |rolled_back| ConfigPatchReceipt {
+        applied: false,
+        acl_requested_revision: requested_revision,
+        acl_applied_revision: current_revision,
+        acl_sha256: acl_config_hash(config),
+        acl_rolled_back: rolled_back,
+    };
+    if requested_revision <= current_revision {
+        return Ok(unchanged(false));
+    }
+
+    let candidate = config.detached_snapshot();
+    let normalized = match patch_acl(&candidate, Some(acl_patch)).and_then(|()| {
+        candidate.set_acl_revision(Some(requested_revision));
+        validate_candidate(instance, &candidate)
+    }) {
+        Ok(normalized) => normalized,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                requested_revision,
+                current_revision,
+                "ACL patch rejected; the previous ACL stays in effect"
+            );
+            return Ok(unchanged(true));
+        }
+    };
+
+    // Same order as a port-forward patch: reserve host resources, write the
+    // ACL and its revision in one durable write, then publish the runtime ACL
+    // and the shared configuration together. A failed write leaves the file
+    // and the running instance unchanged.
+    let runtime = runtime_config_from_normalized(&normalized);
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    let prepared = instance.prepare_port_forwards(&runtime).await?;
+    persist_candidate_if_changed(instance, config, &candidate, persistence).await?;
+    let published = std::sync::atomic::AtomicBool::new(false);
+    let committed = instance
+        .commit_runtime_config_under_operation(
+            runtime.clone(),
+            #[cfg(feature = "proxy-smoltcp-stack")]
+            prepared,
+            || {
+                config.replace_from_snapshot(&candidate);
+                published.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+        .await;
+    if let Err(error) = committed {
+        // Restore the file only if the new ACL was not published; otherwise
+        // the file already matches the running ACL.
+        if !published.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(persistence) = persistence
+            && let Err(restore_error) = persistence.persist(instance.instance_id(), config).await
+        {
+            return Err(error.context(format!(
+                "failed to restore durable configuration after ACL update: {restore_error:#}"
+            )));
+        }
+        return Err(error);
+    }
+    instance
+        .instance_runtime
+        .synchronize_config(&patch, &runtime);
+    instance.instance_runtime.publish_config_patch(patch);
+
+    Ok(ConfigPatchReceipt {
+        applied: true,
+        acl_requested_revision: requested_revision,
+        acl_applied_revision: requested_revision,
+        acl_sha256: acl_config_hash(config),
+        acl_rolled_back: false,
+    })
 }
 
 fn patch_dns(
@@ -841,5 +1013,516 @@ mod dns_tests {
             .is_err()
         );
         assert_eq!(config.get_dns(), Some(cleared));
+    }
+}
+
+/// Giga's ACL patch contract (ae2f368, d532974, e295f5c), ported from the
+/// 2.6.3 `instance.rs` tests to the 2.7 config-patch path.
+#[cfg(test)]
+mod acl_patch_tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use easytier_proto::{
+        acl::{Acl, AclV1, Action, Chain, ChainType, Protocol},
+        api::config::StringPatch,
+    };
+
+    use super::*;
+    use crate::{
+        host::testkit::{TestDns, TestHost},
+        instance::CoreHostAdapters,
+        peers::acl::processor::PacketInfo,
+        process_runtime::CoreProcessRuntime,
+    };
+
+    const BASE_CONFIG: &str = r#"
+instance_name = "giga-acl-patch"
+
+[network_identity]
+network_name = "giga-acl-network"
+network_secret = "network-secret"
+"#;
+
+    #[derive(Default)]
+    struct RecordingPersistence {
+        writes: Mutex<Vec<String>>,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigPatchPersistence for RecordingPersistence {
+        async fn persist(
+            &self,
+            _instance_id: uuid::Uuid,
+            config: &TomlConfig,
+        ) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::Relaxed) {
+                anyhow::bail!("injected config persistence failure");
+            }
+            self.writes.lock().unwrap().push(config.dump());
+            Ok(())
+        }
+    }
+
+    impl RecordingPersistence {
+        fn last_write(&self) -> Option<String> {
+            self.writes.lock().unwrap().last().cloned()
+        }
+
+        fn write_count(&self) -> usize {
+            self.writes.lock().unwrap().len()
+        }
+    }
+
+    fn build_instance(toml: &str) -> Arc<CoreInstance<TestHost>> {
+        let (packet_sink, packet_receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        // The receiver only has to outlive the test.
+        std::mem::forget(packet_receiver);
+        let adapters = CoreHostAdapters::new(
+            Arc::new(TestHost::default()),
+            Arc::new(TestDns),
+            Arc::new(packet_sink),
+            CoreProcessRuntime::new(),
+        );
+        CoreInstance::from_toml(TomlConfig::new_from_str(toml).unwrap(), adapters).unwrap()
+    }
+
+    async fn running_instance(toml: &str) -> Arc<CoreInstance<TestHost>> {
+        let instance = build_instance(toml);
+        instance.start().await.unwrap();
+        instance
+    }
+
+    fn a09_drop_inbound_acl() -> Acl {
+        Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "a09_inbound".to_string(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Drop as i32,
+                    ..Default::default()
+                }],
+                group: None,
+            }),
+        }
+    }
+
+    fn a09_tcp_add(value: &str) -> StringPatch {
+        StringPatch {
+            action: ConfigPatchAction::Add as i32,
+            value: value.to_string(),
+        }
+    }
+
+    fn a09_acl_patch(revision: u64, acl: Option<Acl>, tcp_whitelist: Vec<StringPatch>) -> AclPatch {
+        AclPatch {
+            acl,
+            tcp_whitelist,
+            udp_whitelist: vec![],
+            revision: Some(revision),
+        }
+    }
+
+    fn acl_only(acl: AclPatch) -> InstanceConfigPatch {
+        InstanceConfigPatch {
+            acl: Some(acl),
+            ..Default::default()
+        }
+    }
+
+    fn inbound_tcp_packet() -> PacketInfo {
+        PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 93, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 93, 0, 3)),
+            src_port: Some(45_000),
+            dst_port: Some(17_890),
+            protocol: Protocol::Tcp,
+            packet_size: 64,
+            src_groups: Arc::new(vec!["easytier:direct-tcp".to_string()]),
+            dst_groups: Arc::new(Vec::new()),
+        }
+    }
+
+    /// What the running packet filter does with an inbound TCP packet.
+    fn live_inbound_action(instance: &CoreInstance<TestHost>) -> Action {
+        instance
+            .peer_manager
+            .acl_filter()
+            .get_processor()
+            .process_packet(&inbound_tcp_packet(), ChainType::Inbound)
+            .action
+    }
+
+    fn toml_of(instance: &CoreInstance<TestHost>) -> TomlConfig {
+        instance.toml_config().unwrap()
+    }
+
+    #[tokio::test]
+    async fn acl_patch_returns_revision_and_hash_receipt() {
+        let instance = running_instance(BASE_CONFIG).await;
+        assert_ne!(live_inbound_action(&instance), Action::Drop);
+
+        let receipt = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(42, Some(a09_drop_inbound_acl()), vec![])),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(receipt.applied);
+        assert_eq!(receipt.acl_requested_revision, 42);
+        assert_eq!(receipt.acl_applied_revision, 42);
+        assert_eq!(receipt.acl_sha256.len(), 64);
+        assert!(
+            receipt
+                .acl_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        assert!(!receipt.acl_rolled_back);
+        assert_eq!(receipt.acl_sha256, acl_config_hash(&toml_of(&instance)));
+        assert_eq!(toml_of(&instance).get_acl_revision(), Some(42));
+        assert_eq!(
+            toml_of(&instance).get_acl().unwrap().acl_v1.unwrap().chains[0].default_action,
+            Action::Drop as i32
+        );
+        // The receipt describes the ACL that the packet filter enforces.
+        assert_eq!(live_inbound_action(&instance), Action::Drop);
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_rejects_stale_revision_without_mutating_config() {
+        let instance = running_instance(BASE_CONFIG).await;
+        let persistence = RecordingPersistence::default();
+
+        let baseline = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(2, Some(a09_drop_inbound_acl()), vec![])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+        let baseline_hash = baseline.acl_sha256;
+        let writes = persistence.write_count();
+
+        let stale = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(1, None, vec![a09_tcp_add("443")])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+
+        assert!(!stale.applied);
+        assert_eq!(stale.acl_requested_revision, 1);
+        assert_eq!(stale.acl_applied_revision, 2);
+        assert_eq!(stale.acl_sha256, baseline_hash);
+        assert!(!stale.acl_rolled_back);
+        assert_eq!(toml_of(&instance).get_tcp_whitelist(), Vec::<String>::new());
+        assert_eq!(acl_config_hash(&toml_of(&instance)), baseline_hash);
+        assert_eq!(toml_of(&instance).get_acl_revision(), Some(2));
+        assert_eq!(
+            persistence.write_count(),
+            writes,
+            "stale patch was persisted"
+        );
+        assert!(instance.acl_whitelist_snapshot().tcp_ports.is_empty());
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_repeated_revision_is_idempotent() {
+        let instance = running_instance(BASE_CONFIG).await;
+
+        let first = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(3, None, vec![a09_tcp_add("443")])),
+            None,
+        )
+        .await
+        .unwrap();
+        let first_hash = first.acl_sha256.clone();
+
+        let replay = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(3, None, vec![a09_tcp_add("443")])),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(first.applied);
+        assert_eq!(first.acl_applied_revision, 3);
+        assert!(!replay.applied);
+        assert_eq!(replay.acl_requested_revision, 3);
+        assert_eq!(replay.acl_applied_revision, 3);
+        assert_eq!(replay.acl_sha256, first_hash);
+        assert!(!replay.acl_rolled_back);
+        // Applied once: the add patch did not run a second time.
+        assert_eq!(
+            toml_of(&instance).get_tcp_whitelist(),
+            vec!["443".to_string()]
+        );
+        assert_eq!(instance.acl_whitelist_snapshot().tcp_ports, vec!["443"]);
+        assert_eq!(toml_of(&instance).get_acl_revision(), Some(3));
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_without_revision_takes_the_next_revision() {
+        let instance = running_instance(BASE_CONFIG).await;
+
+        let receipt = apply_config_patch(
+            &instance,
+            acl_only(AclPatch {
+                acl: Some(a09_drop_inbound_acl()),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(receipt.applied);
+        assert_eq!(receipt.acl_requested_revision, 1);
+        assert_eq!(receipt.acl_applied_revision, 1);
+
+        let error = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(u64::MAX, None, vec![])),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds the supported maximum"));
+        assert_eq!(toml_of(&instance).get_acl_revision(), Some(1));
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_mixed_acl_and_config_sections() {
+        let instance = running_instance(BASE_CONFIG).await;
+        let original_hash = acl_config_hash(&toml_of(&instance));
+        let original_hostname = toml_of(&instance).get_hostname();
+
+        for mixed in [
+            InstanceConfigPatch {
+                hostname: Some("mixed-hostname".to_string()),
+                ..acl_only(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![]))
+            },
+            InstanceConfigPatch {
+                // A section added after Giga 2.6.3 is covered as well.
+                dns: Some(easytier_proto::core_config::DnsConfigRaw {
+                    domain: Some("mixed.test".to_owned()),
+                    ..Default::default()
+                }),
+                ..acl_only(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![]))
+            },
+        ] {
+            let err = apply_config_patch(&instance, mixed, None)
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string()
+                    .contains("ACL patch must not be mixed with other config patch sections")
+            );
+        }
+        assert_eq!(toml_of(&instance).get_hostname(), original_hostname);
+        assert_eq!(toml_of(&instance).get_dns(), None);
+        assert_eq!(toml_of(&instance).get_acl(), None);
+        assert_eq!(acl_config_hash(&toml_of(&instance)), original_hash);
+        assert_eq!(toml_of(&instance).get_acl_revision(), None);
+        assert_ne!(live_inbound_action(&instance), Action::Drop);
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_returns_rollback_receipt_when_generated_acl_is_invalid() {
+        let instance = running_instance(BASE_CONFIG).await;
+        let persistence = RecordingPersistence::default();
+
+        let original_receipt = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+        let original_hash = original_receipt.acl_sha256;
+        let writes = persistence.write_count();
+
+        let receipt = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(2, None, vec![a09_tcp_add("not-a-port")])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+
+        assert!(!receipt.applied);
+        assert_eq!(receipt.acl_requested_revision, 2);
+        assert_eq!(receipt.acl_applied_revision, 1);
+        assert_eq!(receipt.acl_sha256, original_hash);
+        assert!(receipt.acl_rolled_back);
+        assert_eq!(toml_of(&instance).get_tcp_whitelist(), Vec::<String>::new());
+        assert_eq!(acl_config_hash(&toml_of(&instance)), original_hash);
+        assert_eq!(toml_of(&instance).get_acl_revision(), Some(1));
+        assert_eq!(
+            persistence.write_count(),
+            writes,
+            "rejected ACL was persisted"
+        );
+        assert_eq!(live_inbound_action(&instance), Action::Drop);
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_persists_revision_with_the_acl_and_survives_restart() {
+        // Trap T-e: upstream persists ACL patches to disk. The revision is
+        // written in the same configuration file, so a restarted instance
+        // still rejects older patches.
+        let instance = running_instance(BASE_CONFIG).await;
+        let persistence = RecordingPersistence::default();
+
+        let applied = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(5, Some(a09_drop_inbound_acl()), vec![])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+        assert!(applied.applied);
+        assert_eq!(
+            persistence.write_count(),
+            1,
+            "ACL and revision are one write"
+        );
+        let saved = persistence.last_write().unwrap();
+        assert!(saved.contains("acl_revision = 5"), "{saved}");
+        assert!(saved.contains("a09_inbound"), "{saved}");
+        instance.stop().await;
+
+        // Restart from the saved file.
+        let restarted = build_instance(&saved);
+        assert_eq!(live_inbound_action(&restarted), Action::Drop);
+        restarted.start().await.unwrap();
+        let stale = apply_config_patch(
+            &restarted,
+            acl_only(a09_acl_patch(4, None, vec![a09_tcp_add("443")])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+        assert!(!stale.applied);
+        assert!(!stale.acl_rolled_back);
+        assert_eq!(stale.acl_applied_revision, 5);
+        assert_eq!(stale.acl_sha256, applied.acl_sha256);
+        assert_eq!(
+            toml_of(&restarted).get_tcp_whitelist(),
+            Vec::<String>::new()
+        );
+        assert_eq!(persistence.write_count(), 1);
+
+        let newer = apply_config_patch(
+            &restarted,
+            acl_only(a09_acl_patch(6, None, vec![a09_tcp_add("443")])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap();
+        assert!(newer.applied);
+        assert!(
+            persistence
+                .last_write()
+                .unwrap()
+                .contains("acl_revision = 6")
+        );
+        restarted.stop().await;
+    }
+
+    #[tokio::test]
+    async fn acl_patch_persistence_failure_changes_nothing() {
+        let instance = running_instance(BASE_CONFIG).await;
+        let persistence = RecordingPersistence::default();
+        persistence.fail.store(true, Ordering::Relaxed);
+
+        let error = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(1, Some(a09_drop_inbound_acl()), vec![])),
+            Some(&persistence),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected config persistence failure")
+        );
+        assert_eq!(toml_of(&instance).get_acl(), None);
+        assert_eq!(toml_of(&instance).get_acl_revision(), None);
+        assert_ne!(live_inbound_action(&instance), Action::Drop);
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn non_acl_patch_reports_the_acl_in_effect() {
+        let instance = running_instance(BASE_CONFIG).await;
+        let applied = apply_config_patch(
+            &instance,
+            acl_only(a09_acl_patch(7, Some(a09_drop_inbound_acl()), vec![])),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let receipt = apply_config_patch(
+            &instance,
+            InstanceConfigPatch {
+                hostname: Some("renamed".to_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            receipt,
+            ConfigPatchReceipt {
+                applied: true,
+                acl_requested_revision: 0,
+                acl_applied_revision: 7,
+                acl_sha256: applied.acl_sha256,
+                acl_rolled_back: false,
+            }
+        );
+        assert_eq!(toml_of(&instance).get_hostname(), "renamed");
+        instance.stop().await;
+    }
+
+    #[tokio::test]
+    async fn configured_acl_is_active_before_instance_run() {
+        // Giga e295f5c loaded the configured ACL before networking started.
+        // 2.7 builds and loads it in `PeerManagerCore::new`, before `start`.
+        let config = TomlConfig::new_from_str(BASE_CONFIG).unwrap();
+        config.set_acl(Some(a09_drop_inbound_acl()));
+        let instance = build_instance(&config.dump());
+
+        assert_eq!(
+            instance.state(),
+            crate::instance::CoreInstanceState::Created
+        );
+        assert_eq!(live_inbound_action(&instance), Action::Drop);
+        assert_eq!(toml_of(&instance).get_acl_revision(), None);
     }
 }
