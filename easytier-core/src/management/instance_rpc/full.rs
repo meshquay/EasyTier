@@ -26,7 +26,7 @@ use easytier_proto::{
 };
 
 use crate::{
-    config::toml::ConfigLoader as _,
+    config::{PeerId, toml::ConfigLoader as _},
     gateway::vpn_portal::{PortalClientState, PortalInfoSnapshot},
     instance::{
         CoreInstance, CoreInstanceHost,
@@ -99,6 +99,33 @@ where
             service_name.to_owned(),
         )),
     }
+}
+
+/// Whether a credential authority RPC comes from another peer.
+///
+/// The authority RPCs serve local callers only. A call is remote when it
+/// names a sending peer that is neither this node nor the peer it addressed.
+/// Every RPC transport (`rpc::server::Server`: the RPC portal, the config
+/// server's reverse RPC, the peer RPC) records both ids from the packet; the
+/// management clients (CLI, config server) send `(1, 1)`. Only in-process
+/// callers (FFI/JNI JSON RPC, direct calls) carry no ids, and they are local.
+fn authority_rpc_is_remote(ctrl: &BaseController, local_peer_id: PeerId) -> bool {
+    let Some(from_peer) = ctrl.source_peer_id() else {
+        return false;
+    };
+    from_peer != local_peer_id && ctrl.destination_peer_id() != Some(from_peer)
+}
+
+fn reject_remote_authority_rpc(
+    ctrl: &BaseController,
+    local_peer_id: PeerId,
+) -> rpc_types::error::Result<()> {
+    if authority_rpc_is_remote(ctrl, local_peer_id) {
+        return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+            "credential authority RPC is local-only"
+        )));
+    }
+    Ok(())
 }
 
 fn credential_info_to_api(info: CoreCredentialInfo) -> CredentialInfo {
@@ -321,22 +348,22 @@ where
 
     async fn generate_credential(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: GenerateCredentialRequest,
     ) -> rpc_types::error::Result<GenerateCredentialResponse> {
+        let instance = self.instance(request.instance.as_ref())?;
+        reject_remote_authority_rpc(&ctrl, instance.peer_id())?;
         if request.ttl_seconds <= 0 {
             return Err(anyhow::anyhow!("ttl_seconds must be positive").into());
         }
-        let generated = self
-            .instance(request.instance.as_ref())?
-            .generate_credential(CredentialCreateOptions {
-                groups: request.groups,
-                allow_relay: request.allow_relay,
-                allowed_proxy_cidrs: request.allowed_proxy_cidrs,
-                ttl: Duration::from_secs(request.ttl_seconds as u64),
-                credential_id: request.credential_id,
-                reusable: request.reusable.unwrap_or(true),
-            })?;
+        let generated = instance.generate_credential(CredentialCreateOptions {
+            groups: request.groups,
+            allow_relay: request.allow_relay,
+            allowed_proxy_cidrs: request.allowed_proxy_cidrs,
+            ttl: Duration::from_secs(request.ttl_seconds as u64),
+            credential_id: request.credential_id,
+            reusable: request.reusable.unwrap_or(true),
+        })?;
         Ok(GenerateCredentialResponse {
             credential_id: generated.credential_id,
             credential_secret: generated.secret,
@@ -346,43 +373,44 @@ where
 
     async fn upsert_credential(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: UpsertCredentialRequest,
     ) -> rpc_types::error::Result<UpsertCredentialResponse> {
-        let changed = self
-            .instance(request.instance.as_ref())?
-            .upsert_credential(CredentialUpsertOptions {
-                credential_id: request.credential_id,
-                credential_secret: request.credential_secret,
-                groups: request.groups,
-                allow_relay: request.allow_relay,
-                allowed_proxy_cidrs: request.allowed_proxy_cidrs,
-                expiry_unix: request.expiry_unix,
-                reusable: request.reusable.unwrap_or(true),
-            })?;
+        let instance = self.instance(request.instance.as_ref())?;
+        reject_remote_authority_rpc(&ctrl, instance.peer_id())?;
+        let changed = instance.upsert_credential(CredentialUpsertOptions {
+            credential_id: request.credential_id,
+            credential_secret: request.credential_secret,
+            groups: request.groups,
+            allow_relay: request.allow_relay,
+            allowed_proxy_cidrs: request.allowed_proxy_cidrs,
+            expiry_unix: request.expiry_unix,
+            reusable: request.reusable.unwrap_or(true),
+        })?;
         Ok(UpsertCredentialResponse { changed })
     }
 
     async fn revoke_credential(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: RevokeCredentialRequest,
     ) -> rpc_types::error::Result<RevokeCredentialResponse> {
+        let instance = self.instance(request.instance.as_ref())?;
+        reject_remote_authority_rpc(&ctrl, instance.peer_id())?;
         Ok(RevokeCredentialResponse {
-            success: self
-                .instance(request.instance.as_ref())?
-                .revoke_credential(&request.credential_id)?,
+            success: instance.revoke_credential(&request.credential_id)?,
         })
     }
 
     async fn list_credentials(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         request: ListCredentialsRequest,
     ) -> rpc_types::error::Result<ListCredentialsResponse> {
+        let instance = self.instance(request.instance.as_ref())?;
+        reject_remote_authority_rpc(&ctrl, instance.peer_id())?;
         Ok(ListCredentialsResponse {
-            credentials: self
-                .instance(request.instance.as_ref())?
+            credentials: instance
                 .credential_snapshots()
                 .into_iter()
                 .map(credential_info_to_api)
@@ -490,5 +518,317 @@ mod tests {
         assert_eq!(failed.endpoint, None);
         assert_eq!(failed.tunnel_ip, None);
         assert_eq!(failed.error.as_deref(), Some("activation failed"));
+    }
+}
+
+#[cfg(test)]
+mod authority_rpc_tests {
+    use easytier_proto::{
+        api::instance::{
+            CredentialManageRpcClientFactory, CredentialManageRpcDescriptor,
+            PeerManageRpcDescriptor,
+        },
+        common::RpcDescriptor,
+        rpc_types::descriptor::{MethodDescriptor as _, ServiceDescriptor as _},
+    };
+
+    use super::*;
+    use crate::{
+        config::toml::TomlConfig,
+        host::testkit::{TestDns, TestHost},
+        instance::CoreHostAdapters,
+        management::{UnsupportedConfigFileStorage, register_instance_management_rpc},
+        process_runtime::CoreProcessRuntime,
+        rpc::{bidirect::BidirectRpcManager, service_registry::ServiceRegistry},
+    };
+
+    const NETWORK_NAME: &str = "authority-rpc-test";
+
+    #[test]
+    fn standalone_and_local_authority_rpc_are_not_remote() {
+        let mut standalone = BaseController::default();
+        standalone.set_peer_ids(1, 1);
+        assert!(!authority_rpc_is_remote(&standalone, 42));
+
+        let mut local_peer = BaseController::default();
+        local_peer.set_peer_ids(42, 42);
+        assert!(!authority_rpc_is_remote(&local_peer, 42));
+        assert!(!authority_rpc_is_remote(&BaseController::default(), 42));
+    }
+
+    #[test]
+    fn remote_authority_rpc_remains_denied() {
+        let mut remote = BaseController::default();
+        remote.set_peer_ids(41, 42);
+        assert!(authority_rpc_is_remote(&remote, 42));
+
+        let mut remote_to_other = BaseController::default();
+        remote_to_other.set_peer_ids(41, 43);
+        assert!(authority_rpc_is_remote(&remote_to_other, 42));
+    }
+
+    struct AuthorityTestFactory;
+
+    impl InstanceFactory for AuthorityTestFactory {
+        type Instance = CoreInstance<TestHost>;
+        type CreateContext = ();
+        type Error = anyhow::Error;
+
+        fn create(
+            &self,
+            config: crate::config::toml::TomlConfig,
+            (): Self::CreateContext,
+        ) -> Result<Arc<Self::Instance>, Self::Error> {
+            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+            CoreInstance::from_toml(
+                config,
+                CoreHostAdapters::new(
+                    Arc::new(TestHost::default()),
+                    Arc::new(TestDns),
+                    Arc::new(packet_sink),
+                    CoreProcessRuntime::new(),
+                ),
+            )
+        }
+    }
+
+    fn authority_instances() -> (
+        Arc<InstanceManager<AuthorityTestFactory>>,
+        Arc<CoreInstance<TestHost>>,
+    ) {
+        let config = TomlConfig::new_from_str(&format!(
+            r#"
+listeners = []
+
+[network_identity]
+network_name = "{NETWORK_NAME}"
+network_secret = "authority-rpc-test-secret"
+"#
+        ))
+        .unwrap();
+        let instances = Arc::new(InstanceManager::new(
+            AuthorityTestFactory,
+            Some(tokio::runtime::Handle::current()),
+        ));
+        let instance = instances.create(config, ()).unwrap();
+        (instances, instance)
+    }
+
+    fn generate_request(credential_id: &str) -> GenerateCredentialRequest {
+        GenerateCredentialRequest {
+            groups: vec!["easytier:direct-tcp".to_owned()],
+            ttl_seconds: 3600,
+            credential_id: Some(credential_id.to_owned()),
+            reusable: Some(false),
+            ..Default::default()
+        }
+    }
+
+    fn assert_local_only(result: rpc_types::error::Result<impl std::fmt::Debug>) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("local-only"), "{error}");
+    }
+
+    /// The credential RPCs reached through the real RPC transport (the one
+    /// behind the RPC portal, the config server's reverse RPC and the peer
+    /// RPC) see the packet's peer ids: a caller naming another peer is
+    /// denied, the management clients' `(1, 1)` is served. If the transport
+    /// dropped the ids, the remote calls below would be served.
+    #[tokio::test]
+    async fn credential_rpcs_over_the_rpc_transport_deny_remote_callers() {
+        let (instances, instance) = authority_instances();
+        let local_peer_id = instance.peer_id();
+        let remote_peer_id = local_peer_id.wrapping_add(1);
+
+        let server = BidirectRpcManager::new();
+        register_instance_management_rpc(
+            instances.clone(),
+            server.rpc_server().registry(),
+            Arc::new(UnsupportedConfigFileStorage),
+        );
+        let client = BidirectRpcManager::new();
+        client.run_with_tunnel(server.run_and_create_tunnel());
+        let scoped = |from: PeerId, to: PeerId| {
+            client
+                .rpc_client()
+                .scoped_client::<CredentialManageRpcClientFactory<BaseController>>(
+                    from,
+                    to,
+                    String::new(),
+                )
+        };
+
+        for (from, to) in [(remote_peer_id, local_peer_id), (remote_peer_id, 1)] {
+            let remote = scoped(from, to);
+            assert_local_only(
+                remote
+                    .generate_credential(BaseController::default(), generate_request("remote"))
+                    .await,
+            );
+            assert_local_only(
+                remote
+                    .upsert_credential(
+                        BaseController::default(),
+                        UpsertCredentialRequest {
+                            credential_id: "remote-import".to_owned(),
+                            credential_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                                .to_owned(),
+                            expiry_unix: i64::MAX,
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+            );
+            assert_local_only(
+                remote
+                    .revoke_credential(
+                        BaseController::default(),
+                        RevokeCredentialRequest {
+                            credential_id: "local".to_owned(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+            );
+            assert_local_only(
+                remote
+                    .list_credentials(BaseController::default(), ListCredentialsRequest::default())
+                    .await,
+            );
+        }
+        assert!(instance.credential_snapshots().is_empty());
+
+        for (from, to) in [(1, 1), (local_peer_id, local_peer_id)] {
+            let local = scoped(from, to);
+            let issued = local
+                .generate_credential(BaseController::default(), generate_request("local"))
+                .await
+                .unwrap();
+            assert_eq!(issued.credential_id, "local");
+            let listed = local
+                .list_credentials(BaseController::default(), ListCredentialsRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(listed.credentials.len(), 1);
+        }
+
+        let cli = scoped(1, 1);
+        assert!(
+            cli.revoke_credential(
+                BaseController::default(),
+                RevokeCredentialRequest {
+                    credential_id: "local".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        // The tombstone: the revoked authority ID is not issued again.
+        assert!(
+            cli.generate_credential(BaseController::default(), generate_request("local"))
+                .await
+                .is_err()
+        );
+
+        client.stop().await;
+        server.stop().await;
+    }
+
+    /// In-process management calls (FFI/JNI JSON RPC) carry no peer ids and
+    /// are local, as in Giga 2.6.3.
+    #[tokio::test]
+    async fn in_process_json_rpc_is_local() {
+        let (instances, _instance) = authority_instances();
+        let response = call_instance_json_rpc(
+            &instances,
+            "api.instance.CredentialManageRpcService",
+            "list_credentials",
+            None,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(response.is_object(), "{response}");
+    }
+
+    fn registers_credential_rpc(registry: &ServiceRegistry, domain_name: &str) -> bool {
+        let descriptor = CredentialManageRpcDescriptor;
+        descriptor.methods().iter().any(|method| {
+            registry
+                .get_method_name(&RpcDescriptor {
+                    domain_name: domain_name.to_owned(),
+                    service_name: descriptor.name().to_owned(),
+                    proto_name: descriptor.proto_name().to_owned(),
+                    method_index: method.index().into(),
+                })
+                .is_some()
+        })
+    }
+
+    /// The credential authority RPCs are management services only: a
+    /// started instance does not offer them to other peers over the peer
+    /// RPC, so the peer-id check above is defence in depth.
+    #[tokio::test]
+    async fn peer_rpc_does_not_offer_credential_rpcs() {
+        let (instances, instance) = authority_instances();
+        let management = ServiceRegistry::new();
+        register_instance_management_rpc(
+            instances.clone(),
+            &management,
+            Arc::new(UnsupportedConfigFileStorage),
+        );
+        assert!(registers_credential_rpc(&management, ""));
+
+        instance.start().await.unwrap();
+        let peer_rpc = instance.peer_manager().get_peer_rpc_mgr();
+        for domain_name in ["", NETWORK_NAME] {
+            assert!(!registers_credential_rpc(
+                peer_rpc.rpc_server().registry(),
+                domain_name
+            ));
+        }
+        instance.stop().await;
+    }
+
+    /// The WASI management surface forwards a fixed set of services to the
+    /// host; the credential authority RPCs are not among them.
+    #[tokio::test]
+    async fn wasi_forwarded_management_does_not_offer_credential_rpcs() {
+        use crate::management::forwarded_rpc::{
+            ManagementRpcForwarder, register_forwarded_instance_management_rpc,
+        };
+
+        #[derive(Clone)]
+        struct RefusingForwarder;
+
+        #[async_trait::async_trait]
+        impl ManagementRpcForwarder for RefusingForwarder {
+            async fn forward(
+                &self,
+                _full_method_name: String,
+                _input: bytes::Bytes,
+            ) -> rpc_types::error::Result<bytes::Bytes> {
+                Err(anyhow::anyhow!("not forwarded in this test").into())
+            }
+        }
+
+        let registry = ServiceRegistry::new();
+        register_forwarded_instance_management_rpc(RefusingForwarder, &registry);
+        let peer_manage = PeerManageRpcDescriptor;
+        assert!(
+            registry
+                .resolve_method(
+                    "",
+                    &format!(
+                        "{}.{}.ListPeer",
+                        peer_manage.package(),
+                        peer_manage.proto_name()
+                    )
+                )
+                .is_some()
+        );
+        assert!(!registers_credential_rpc(&registry, ""));
     }
 }
