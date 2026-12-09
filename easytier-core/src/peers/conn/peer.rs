@@ -777,9 +777,20 @@ mod tests {
         }
     }
 
+    /// Empties the peer before it drops: these connections never shook hands,
+    /// and `Peer::drop` reads the handshake info of every connection it holds.
+    struct ClearConns<'a>(&'a Peer);
+
+    impl Drop for ClearConns<'_> {
+        fn drop(&mut self) {
+            self.0.conns.clear();
+        }
+    }
+
     #[tokio::test]
     async fn default_conn_prefers_confirmed_faketcp_and_keeps_udp_as_standby() {
         let peer = new_peer();
+        let _clear = ClearConns(&peer);
         let udp = typed_conn(PeerConnectionOrigin::UdpHolePunch, "udp");
         udp.record_latency_for_test(10_000);
         let faketcp = typed_conn(PeerConnectionOrigin::TcpHolePunch, "faketcp_windivert");

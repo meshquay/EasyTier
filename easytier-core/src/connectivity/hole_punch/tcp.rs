@@ -2255,19 +2255,24 @@ mod tests {
             Arc::new(ExternalTaskSignal::new())
         }
         async fn candidates(&self) -> Vec<TcpPunchCandidate> {
-            vec![TcpPunchCandidate {
-                peer_id: 2,
-                tcp_nat_type: self.peer_nat_type,
-                // A peer that answers with a FakeTCP version is a FakeTCP node and
-                // advertises the bit; `supported_version: None` emulates a node
-                // without FakeTCP (the 2.6.3 clients), which has neither.
-                feature_flag: Some(PeerFeatureFlag {
-                    supports_faketcp_punch: self.supported_version.is_some(),
-                    ..Default::default()
-                }),
-                has_direct_connection: false,
-                has_recent_traffic: true,
-            }]
+            // Peer 2, and 4242, the extra-punch test's peer of its own: FakeTCP
+            // is offered only to a peer with route info that carries the bit.
+            [2, 4242]
+                .into_iter()
+                .map(|peer_id| TcpPunchCandidate {
+                    peer_id,
+                    tcp_nat_type: self.peer_nat_type,
+                    // A peer that answers with a FakeTCP version is a FakeTCP node
+                    // and advertises the bit; `supported_version: None` emulates a
+                    // node without FakeTCP (the 2.6.3 clients), which has neither.
+                    feature_flag: Some(PeerFeatureFlag {
+                        supports_faketcp_punch: self.supported_version.is_some(),
+                        ..Default::default()
+                    }),
+                    has_direct_connection: false,
+                    has_recent_traffic: true,
+                })
+                .collect()
         }
         fn rpc_stub(
             &self,
