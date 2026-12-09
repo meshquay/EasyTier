@@ -228,7 +228,7 @@ pub struct SecureDatagramSession {
 impl std::fmt::Debug for SecureDatagramSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecureDatagramSession")
-            .field("root_key", &self.root_key)
+            .field("root_key", &"<redacted>")
             .field("session_generation", &self.session_generation)
             .field("send_epoch", &self.send_epoch)
             .field("send_seq", &self.send_seq)
@@ -783,6 +783,19 @@ mod tests {
 
             false
         }
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_root_key() {
+        let root_key = [0xa5_u8; 32];
+        let session =
+            SecureDatagramSession::new(root_key, 1, 0, "aes-256-gcm".into(), "aes-256-gcm".into());
+        let debug = format!("{session:?}");
+
+        let list = format!("{root_key:?}");
+        assert!(!debug.contains(&list[1..list.len() - 1]));
+        assert!(!debug.contains("a5a5a5a5"));
+        assert!(debug.contains("root_key: \"<redacted>\""));
     }
 
     #[test]
