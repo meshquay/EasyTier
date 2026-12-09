@@ -17,6 +17,10 @@ use rand::Rng as _;
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+use super::round_limits::{
+    RESPONDER_FAKETCP_DIALS, RESPONDER_TCP_DIALS, ResponderRounds, TCP_ROUND_TIMEOUT,
+};
+
 use crate::{
     config::{P2pPolicyFlags, PeerId},
     connectivity::{
@@ -287,10 +291,6 @@ const STUN_REDETECT_INTERVAL: Duration = Duration::from_secs(30);
 /// PUNCH_BACKOFF_MAX, and a success or a direct connection starts it over.
 const PUNCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const PUNCH_BACKOFF_MAX: Duration = Duration::from_secs(120);
-/// Giga: responder rounds (TCP and FakeTCP) this node runs at once, for all callers together.
-/// The responder keeps no per-caller state (a caller id is written by the sender), so this cap
-/// is what bounds the ports, mappings and dials that callers can make it spend.
-const MAX_RESPONDER_ROUNDS: usize = 16;
 
 fn spray_targets(ip: IpAddr, count: usize) -> Vec<SocketAddr> {
     let span = usize::from(u16::MAX - SPRAY_FIRST_PORT) + 1;
@@ -413,6 +413,24 @@ where
     let port = listener.local_addr()?.port();
     tracing::debug!(?bind_addr, port, "tcp hole punch selected local port");
     Ok(port)
+}
+
+/// Giga: the dials an ordinary (not sweep) responder round makes at most.
+fn responder_dial_limit(mode: PunchMode) -> u32 {
+    if mode == PunchMode::FakeTcp {
+        RESPONDER_FAKETCP_DIALS
+    } else {
+        RESPONDER_TCP_DIALS
+    }
+}
+
+/// Giga: when a responder round ends at the latest, whatever it waits on.
+fn responder_round_deadline(mode: PunchMode) -> Duration {
+    if mode == PunchMode::FakeTcp {
+        FAKETCP_ROUND_TIMEOUT
+    } else {
+        TCP_ROUND_TIMEOUT
+    }
 }
 
 // TCP supports simultaneous connect, so both peers may dial from the mapped port.
@@ -779,7 +797,7 @@ impl TcpHolePunchBlacklist {
 /// Giga: only rounds this node started count. A responder round names its peer by the RPC
 /// caller id, which the sender writes, so the responder records nothing here and never declines
 /// a caller for backoff: otherwise anyone could name a real peer and hold off this node's rounds
-/// with it. The responder bounds its work with MAX_RESPONDER_ROUNDS instead.
+/// with it. The responder bounds its work with the in-flight limits of `round_limits` instead.
 #[derive(Default)]
 struct PunchBackoff {
     entries: DashMap<PeerId, (u32, crate::foundation::time::Instant)>,
@@ -896,6 +914,8 @@ where
     /// runs as an ordinary FakeTCP round from the one mapped port.
     faketcp_sweep: AtomicBool,
     active_rounds: Arc<DashMap<RoundToken, ActiveRound>>,
+    /// Giga: the responder rounds in flight, in total and per caller.
+    responder_rounds: ResponderRounds,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -922,6 +942,7 @@ where
             faketcp_enabled,
             faketcp_sweep: AtomicBool::new(false),
             active_rounds: Arc::new(DashMap::new()),
+            responder_rounds: ResponderRounds::default(),
         })
     }
 
@@ -981,14 +1002,6 @@ where
         Ok(caller)
     }
 
-    /// Giga: responder rounds still running. Finished ones are reaped first,
-    /// so the count does not wait for the background reaper.
-    fn responder_rounds_in_flight(&self) -> usize {
-        let mut tasks = self.tasks.lock().unwrap();
-        while tasks.try_join_next().is_some() {}
-        tasks.len()
-    }
-
     async fn stop(&self) {
         let reaper = self.reaper.lock().unwrap().take();
         if let Some(reaper) = reaper {
@@ -1023,7 +1036,8 @@ where
         // back. This RPC is the only one that starts a TCP or FakeTCP round,
         // the re-coordination with `previous_round_token` included. A caller
         // without a peer id is refused there too.
-        let from_peer_id = Some(self.ensure_caller_entitled(&controller).await?);
+        let caller = self.ensure_caller_entitled(&controller).await?;
+        let from_peer_id = Some(caller);
         if from_peer_id.is_some_and(super::is_udp_only_peer) {
             // The initiator takes this answer as "no TCP punching here",
             // blacklists this node and stops punching it.
@@ -1033,16 +1047,13 @@ where
                 "UDP-only peer".to_owned(),
             ));
         }
-        // Giga: no per-caller backoff here (see PunchBackoff); a global cap on
-        // the rounds in flight instead. The busy answer is not
+        // Giga: the round's place, taken in one step before any port, mapping
+        // or dial, in total and for this caller (see `round_limits`). No
+        // per-caller backoff here (see PunchBackoff). The permit moves into
+        // the round task and is freed when the round ends, on every path; an
+        // early return below frees it at once. The decline is not
         // `InvalidServiceKey`, so the initiator does not blacklist this node.
-        if self.responder_rounds_in_flight() >= MAX_RESPONDER_ROUNDS {
-            tracing::info!(
-                ?from_peer_id,
-                "tcp hole punch rpc declined (responder rounds at the cap)"
-            );
-            return Err(anyhow::anyhow!("tcp hole punch responder busy").into());
-        }
+        let permit = self.responder_rounds.admit(caller)?;
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -1144,6 +1155,7 @@ where
         tasks.spawn(async move {
             let _completion = completion;
             let _mapping_hold = mapping_hold;
+            let _permit = permit;
             // Giga: the outcome is only logged. It is not recorded against the
             // caller id (see PunchBackoff).
             tokio::select! {
@@ -1151,8 +1163,8 @@ where
                 _ = cancel.cancelled() => {
                     tracing::debug!(?remote_mapped_addr, "FakeTCP hole-punch round cancelled");
                 }
-                _ = crate::foundation::time::sleep(FAKETCP_ROUND_TIMEOUT), if mode == PunchMode::FakeTcp => {
-                    tracing::warn!(?remote_mapped_addr, "FakeTCP hole-punch round deadline expired");
+                _ = crate::foundation::time::sleep(responder_round_deadline(mode)) => {
+                    tracing::warn!(?mode, ?remote_mapped_addr, "hole-punch responder round deadline expired");
                 }
                 result = async {
                     if sweep {
@@ -1161,7 +1173,7 @@ where
                         try_connect_with_mode(
                             host, transport_sink, remote_mapped_addr, local_port,
                             socket_context, TcpHolePunchAdmission::Client,
-                            if mode == PunchMode::FakeTcp { u32::MAX } else { 5 },
+                            responder_dial_limit(mode),
                             DIAL_WINDOW, mode,
                         ).await
                     }
@@ -4245,47 +4257,371 @@ mod tests {
         );
     }
 
-    /// FakeTCP port review: with no per-caller backoff, the responder caps
-    /// its rounds in flight for all callers together. Past the cap a request
-    /// is declined before any port, mapping or dial, with an answer that
-    /// does not blacklist this node; a finished round frees its slot.
+    /// A STUN provider whose TCP mappings take a second, so that requests
+    /// arriving together are all in flight at once.
+    struct StallingStun(Events);
+
+    #[async_trait]
+    impl StunInfoProvider for StallingStun {
+        fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+            crate::proto::common::StunInfo {
+                tcp_nat_type: NatType::PortRestricted as i32,
+                ..Default::default()
+            }
+        }
+        async fn get_tcp_port_mapping(&self, port: u16) -> anyhow::Result<SocketAddr> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.0.lock().unwrap().push(Event::Mapping(port));
+            Ok(SocketAddr::new("192.0.2.1".parse().unwrap(), port))
+        }
+        async fn get_udp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unexpected UDP mapping")
+        }
+        fn update_stun_info(&self) {}
+    }
+
+    /// A transport sink whose tunnel handshake never ends.
+    struct HangingSink;
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for HangingSink {
+        type ConnectedSocket = TestSocket;
+        type AcceptedSocket = TestSocket;
+        async fn add_connected_transport(
+            &self,
+            socket: TestSocket,
+            _: url::Url,
+            _: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            let _socket = socket;
+            std::future::pending().await
+        }
+        async fn add_accepted_transport(
+            &self,
+            socket: TestSocket,
+            _: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            let _socket = socket;
+            std::future::pending().await
+        }
+    }
+
+    fn server_with(
+        host: TestHost,
+        stun: Arc<dyn StunInfoProvider>,
+        sink: Arc<TcpHolePunchTransportSinkFor<TestHost>>,
+    ) -> Arc<TcpHolePunchServer<TestHost>> {
+        let server = TcpHolePunchServer::new(
+            Arc::new(host),
+            stun,
+            SocketContext::default(),
+            sink,
+            true,
+            entitled_callers(),
+        );
+        server.stopping.store(false, Ordering::Release);
+        server
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn count_events(events: &Events, matches: fn(&Event) -> bool) -> usize {
+        recorded(events)
+            .iter()
+            .filter(|event| matches(event))
+            .count()
+    }
+
+    fn is_bind(event: &Event) -> bool {
+        matches!(event, Event::Bind(_))
+    }
+
+    fn is_mapping(event: &Event) -> bool {
+        matches!(event, Event::Mapping(_))
+    }
+
+    /// FakeTCP port review (R2, global cap): a burst of simultaneous requests
+    /// from several callers, RESPONDER_ROUNDS_TOTAL + 8 of them, arriving
+    /// while the admitted ones still wait on their STUN mapping. Exactly
+    /// RESPONDER_ROUNDS_TOTAL get a place; the rest are refused before any
+    /// port choice or mapping. A finished round frees its place.
     #[tokio::test(start_paused = true)]
-    async fn responder_caps_rounds_in_flight_for_all_callers() {
+    async fn a_burst_of_simultaneous_requests_keeps_at_most_the_cap_in_flight() {
+        use super::super::round_limits::RESPONDER_ROUNDS_TOTAL;
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        let server = server_with(
+            host,
+            Arc::new(StallingStun(events.clone())),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+        );
+        // Callers 1..=9, at most three requests each: only the total limits.
+        let burst = RESPONDER_ROUNDS_TOTAL + 8;
+        let results = futures::future::join_all((0..burst).map(|request| {
+            server.exchange_mapped_addr(from_peer(1 + (request % 9) as PeerId), faketcp_request())
+        }))
+        .await;
+        let admitted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(admitted, RESPONDER_ROUNDS_TOTAL);
+        for result in results.iter().filter(|result| result.is_err()) {
+            let error = result.as_ref().unwrap_err();
+            assert!(
+                error.to_string().contains("too many rounds running"),
+                "{error}"
+            );
+            assert!(!matches!(
+                error,
+                rpc_types::error::Error::InvalidServiceKey(..)
+            ));
+        }
+        assert_eq!(count_events(&events, is_bind), RESPONDER_ROUNDS_TOTAL);
+        assert_eq!(count_events(&events, is_mapping), RESPONDER_ROUNDS_TOTAL);
+        assert_eq!(server.responder_rounds.running(), RESPONDER_ROUNDS_TOTAL);
+
+        drain_rounds(&server).await;
+        assert_eq!(server.responder_rounds.running(), 0);
+        assert!(server.active_rounds.is_empty());
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+    }
+
+    /// FakeTCP port review (R2, per-caller cap): the same for one caller. A
+    /// burst of RESPONDER_ROUNDS_PER_PEER + 3 simultaneous requests from peer
+    /// 2 leaves RESPONDER_ROUNDS_PER_PEER in flight and refuses the rest
+    /// before any port choice or mapping; another caller still gets a place.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_from_one_caller_keeps_at_most_the_per_peer_cap_in_flight() {
+        use super::super::round_limits::RESPONDER_ROUNDS_PER_PEER;
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        let server = server_with(
+            host,
+            Arc::new(StallingStun(events.clone())),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+        );
+        let results = futures::future::join_all(
+            (0..RESPONDER_ROUNDS_PER_PEER + 3)
+                .map(|_| server.exchange_mapped_addr(from_peer(2), faketcp_request())),
+        )
+        .await;
+        let admitted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(admitted, RESPONDER_ROUNDS_PER_PEER);
+        for result in results.iter().filter(|result| result.is_err()) {
+            let error = result.as_ref().unwrap_err();
+            assert!(error.to_string().contains("with this peer"), "{error}");
+        }
+        assert_eq!(count_events(&events, is_bind), RESPONDER_ROUNDS_PER_PEER);
+        assert_eq!(count_events(&events, is_mapping), RESPONDER_ROUNDS_PER_PEER);
+
+        // Peer 2's rounds are still in flight: 2 is refused, 3 is not.
+        assert!(
+            server
+                .exchange_mapped_addr(from_peer(2), faketcp_request())
+                .await
+                .is_err()
+        );
+        server
+            .exchange_mapped_addr(from_peer(3), faketcp_request())
+            .await
+            .unwrap();
+        assert_eq!(
+            server.responder_rounds.running(),
+            RESPONDER_ROUNDS_PER_PEER + 1
+        );
+        drain_rounds(&server).await;
+        assert_eq!(server.responder_rounds.running(), 0);
+    }
+
+    /// FakeTCP port review (R2, bounded dials): an ordinary FakeTCP responder
+    /// round dials at most RESPONDER_FAKETCP_DIALS times (it was `u32::MAX`)
+    /// and an ordinary TCP round RESPONDER_TCP_DIALS times. With an unlimited
+    /// window the cap alone ends the dial loop; a server round whose dials
+    /// are all refused stays within it.
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_responder_dials_never_exceed_the_dial_cap() {
+        assert_eq!(
+            responder_dial_limit(PunchMode::FakeTcp),
+            RESPONDER_FAKETCP_DIALS
+        );
+        assert_eq!(responder_dial_limit(PunchMode::Tcp), RESPONDER_TCP_DIALS);
+
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = usize::MAX;
+        let result = try_connect_with_mode(
+            Arc::new(host),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            "1.1.1.1:31000".parse().unwrap(),
+            21000,
+            SocketContext::default(),
+            TcpHolePunchAdmission::Client,
+            responder_dial_limit(PunchMode::FakeTcp),
+            Duration::from_secs(24 * 3600),
+            PunchMode::FakeTcp,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(dials(&events), RESPONDER_FAKETCP_DIALS as usize);
+
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = usize::MAX;
+        let server = test_server(host);
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+        let made = dials(&events);
+        assert!(
+            made > RESPONDER_TCP_DIALS as usize && made <= RESPONDER_FAKETCP_DIALS as usize,
+            "{made}"
+        );
+        assert_eq!(server.responder_rounds.running(), 0);
+    }
+
+    /// FakeTCP port review (R2, release): a responder round frees its permit,
+    /// its active-round entry and its task on every way it ends: an error
+    /// after admission (a bad request, a stopping server), failed dials, the
+    /// FakeTCP and TCP deadlines, cancellation by a fallback request, and
+    /// server stop.
+    #[tokio::test(start_paused = true)]
+    async fn responder_permits_are_released_after_error_cancel_and_timeout() {
+        fn tcp_request() -> TcpHolePunchRequest {
+            TcpHolePunchRequest {
+                faketcp_version: None,
+                ..faketcp_request()
+            }
+        }
+
+        // Errors after admission.
+        let events = Events::default();
+        let server = test_server(TestHost::new(true, events.clone()));
+        let error = server
+            .exchange_mapped_addr(
+                from_peer(2),
+                TcpHolePunchRequest {
+                    connector_mapped_addr: None,
+                    ..faketcp_request()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("connector_mapped_addr"),
+            "{error}"
+        );
+        assert_eq!(server.responder_rounds.running(), 0);
+        server.stopping.store(true, Ordering::Release);
+        assert!(matches!(
+            server
+                .exchange_mapped_addr(from_peer(2), faketcp_request())
+                .await,
+            Err(rpc_types::error::Error::Shutdown)
+        ));
+        assert_eq!(server.responder_rounds.running(), 0);
+        assert_eq!(dials(&events), 0);
+
+        // Failed dials.
         let events = Events::default();
         let mut host = TestHost::new(true, events.clone());
         host.refuse_connect = true;
         let server = test_server(host);
-        for round in 0..MAX_RESPONDER_ROUNDS {
-            let caller = [2, 3, 4][round % 3];
-            server
-                .exchange_mapped_addr(from_peer(caller), faketcp_request())
-                .await
-                .unwrap();
-        }
-        let mappings = |events: &Events| {
-            recorded(events)
-                .iter()
-                .filter(|event| matches!(event, Event::Mapping(_)))
-                .count()
-        };
-        assert_eq!(mappings(&events), MAX_RESPONDER_ROUNDS);
-        let busy = server
-            .exchange_mapped_addr(from_peer(5), faketcp_request())
-            .await
-            .unwrap_err();
-        assert!(!matches!(
-            busy,
-            rpc_types::error::Error::InvalidServiceKey(..)
-        ));
-        assert!(busy.to_string().contains("busy"), "{busy}");
-        assert_eq!(mappings(&events), MAX_RESPONDER_ROUNDS);
-
-        drain_rounds(&server).await;
         server
-            .exchange_mapped_addr(from_peer(5), faketcp_request())
+            .exchange_mapped_addr(from_peer(2), tcp_request())
             .await
             .unwrap();
+        assert_eq!(server.responder_rounds.running(), 1);
         drain_rounds(&server).await;
+        assert_eq!(dials(&events), RESPONDER_TCP_DIALS as usize);
+        assert_eq!(server.responder_rounds.running(), 0);
+
+        // Deadlines: a tunnel handshake that never ends.
+        for (request, deadline) in [
+            (faketcp_request(), FAKETCP_ROUND_TIMEOUT),
+            (tcp_request(), TCP_ROUND_TIMEOUT),
+        ] {
+            let events = Events::default();
+            let server = server_with(
+                TestHost::new(true, events.clone()),
+                Arc::new(TestStun(events.clone())),
+                Arc::new(HangingSink),
+            );
+            let start = tokio::time::Instant::now();
+            server
+                .exchange_mapped_addr(from_peer(2), request)
+                .await
+                .unwrap();
+            assert_eq!(server.responder_rounds.running(), 1);
+            drain_rounds(&server).await;
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= deadline && elapsed < deadline + Duration::from_secs(1),
+                "{elapsed:?}"
+            );
+            assert_eq!(server.responder_rounds.running(), 0);
+            assert!(server.active_rounds.is_empty());
+        }
+
+        // Cancellation: a fallback request ends the FakeTCP round it replaces.
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        let server = test_server(host);
+        let response = server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(server.responder_rounds.running(), 1);
+        server
+            .exchange_mapped_addr(
+                from_peer(2),
+                TcpHolePunchRequest {
+                    previous_round_token: response.round_token,
+                    ..tcp_request()
+                },
+            )
+            .await
+            .unwrap();
+        // Only the fallback round holds a place now.
+        assert_eq!(server.responder_rounds.running(), 1);
+        assert!(server.active_rounds.is_empty());
+        drain_rounds(&server).await;
+        assert_eq!(server.responder_rounds.running(), 0);
+
+        // Server stop aborts the round.
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        let server = test_server(host);
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(server.responder_rounds.running(), 1);
+        server.stop().await;
+        assert_eq!(server.responder_rounds.running(), 0);
+        assert!(server.active_rounds.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
