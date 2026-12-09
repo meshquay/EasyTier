@@ -35,5 +35,5 @@ where
     instance
         .toml_config()
         .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))
-        .map(|config| config.dump())
+        .map(|config| config.dump_redacted())
 }

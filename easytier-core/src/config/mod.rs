@@ -22,6 +22,10 @@ pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
 
+/// Placeholder that replaces an authority secret (network secret, private key,
+/// credential or group secret) in configuration text and management responses.
+pub const REDACTED_SECRET: &str = "<redacted>";
+
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
     "txt:stun.easytier.cn",
     "stun.miwifi.com",

@@ -529,7 +529,7 @@ impl TomlConfig {
 
     #[cfg(feature = "config-write")]
     fn redact_secrets(config: &mut Config) {
-        const REDACTED: &str = "<redacted>";
+        const REDACTED: &str = super::REDACTED_SECRET;
 
         if let Some(secret) = config
             .network_identity
@@ -1377,6 +1377,60 @@ enabled = true
         let identity = config.get_network_identity();
         assert_eq!(identity.network_name, "credential-network");
         assert_eq!(identity.network_secret, None);
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn dump_redacted_removes_authority_secrets_without_mutating_config() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+        let private_key = x25519_dalek::StaticSecret::from([0x5a_u8; 32]);
+        let private_key_text = BASE64_STANDARD.encode(private_key.as_bytes());
+        let public_key_text =
+            BASE64_STANDARD.encode(x25519_dalek::PublicKey::from(&private_key).as_bytes());
+        let config = TomlConfig::new_from_str(&format!(
+            r#"
+[network_identity]
+network_name = "giga-a09"
+network_secret = "super-secret-network-value"
+
+[secure_mode]
+enabled = true
+local_private_key = "{private_key_text}"
+local_public_key = "{public_key_text}"
+
+[[managed_credentials]]
+credential_id = "managed-a"
+credential_secret = "super-secret-credential-value"
+expiry_unix = 2000000000
+"#
+        ))
+        .unwrap();
+        let before = config.dump();
+
+        let redacted = config.dump_redacted();
+
+        assert!(redacted.contains(crate::config::REDACTED_SECRET));
+        assert!(!redacted.contains("super-secret-network-value"));
+        assert!(!redacted.contains(&private_key_text));
+        assert!(!redacted.contains("super-secret-credential-value"));
+        assert!(redacted.contains(&format!("local_public_key = \"{public_key_text}\"")));
+        assert!(redacted.contains("credential_id = \"managed-a\""));
+        assert_eq!(config.dump(), before);
+        assert_eq!(
+            config.get_network_identity().network_secret.as_deref(),
+            Some("super-secret-network-value")
+        );
+        assert_eq!(
+            config
+                .get_secure_mode()
+                .and_then(|secure_mode| secure_mode.local_private_key),
+            Some(private_key_text)
+        );
+        assert_eq!(
+            config.get_managed_credentials()[0].credential_secret,
+            "super-secret-credential-value"
+        );
     }
 
     #[cfg(feature = "config-write")]
