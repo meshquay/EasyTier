@@ -32,6 +32,12 @@ const MAX_PENDING: usize = 128;
 const MAX_PENDING_FLOW_FRAMES: usize = 16;
 /// Bytes all unclaimed passive flows of the process may buffer together.
 const MAX_PENDING_BYTES: usize = 4 << 20;
+/// After the handshake an inbound RST or FIN closes the flow only when its
+/// sequence number lies within this distance of the peer's next sequence
+/// number, or where the peer's kernel decoy sends its FIN or RST (RFC 5961:
+/// an off-path spoofer has to guess it). Only data that starts inside this
+/// distance ahead moves the peer's next sequence number on.
+const CLOSE_WINDOW: u32 = 256 * 1024;
 
 /// Accounts for the frames that unclaimed passive flows buffer, across every
 /// capture of the process. Frames over a cap are dropped and counted.
@@ -284,6 +290,11 @@ struct Flow {
     pending: Mutex<Option<PendingCharge>>,
     /// Data packets discarded over the pending buffer caps.
     pending_cap_drops: AtomicU64,
+    /// The peer's next sequence number, as far as in-window data shows. Set
+    /// from the handshake on the first segment after it.
+    receive_next: Mutex<Option<u32>>,
+    /// Inbound RST or FIN segments ignored as outside [`CLOSE_WINDOW`].
+    ignored_closes: AtomicU64,
     local: SocketAddr,
     remote: SocketAddr,
     created: Instant,
@@ -326,6 +337,8 @@ impl Flow {
             reported_queue_full_drops: AtomicU64::new(0),
             pending: Mutex::new(charge),
             pending_cap_drops: AtomicU64::new(0),
+            receive_next: Mutex::new(None),
+            ignored_closes: AtomicU64::new(0),
             local,
             remote,
             created: Instant::now(),
@@ -360,7 +373,42 @@ impl Flow {
         self.sender.lock().unwrap().take();
     }
 
+    /// Moves the peer's next sequence number on with in-window data and says
+    /// whether an inbound segment goes on. Before the handshake completes
+    /// every segment does, and any RST or FIN fails it.
+    fn accept_inbound(&self, packet: &Bytes) -> bool {
+        let Some(initial) = self.handshake.borrow().initial else {
+            return true;
+        };
+        let Some((_, _, _, tcp)) = parse_ip_packet(packet) else {
+            return true;
+        };
+        let seq = tcp.seq_number().0 as u32;
+        let mut next = self.receive_next.lock().unwrap();
+        let next = next.get_or_insert(initial.ack);
+        if tcp.rst() || tcp.fin() {
+            // The kernel decoy never sends data: its FIN carries the
+            // sequence number right after its SYN, a RST after that FIN one
+            // more.
+            let decoy = seq.wrapping_sub(initial.ack) < 2;
+            let near = (seq.wrapping_sub(*next) as i32).unsigned_abs() < CLOSE_WINDOW;
+            if !decoy && !near {
+                self.ignored_closes.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return true;
+        }
+        let length = tcp.payload().len() as u32;
+        if !tcp.syn() && length != 0 && seq.wrapping_sub(*next) < CLOSE_WINDOW {
+            *next = seq.wrapping_add(length);
+        }
+        true
+    }
+
     fn receive(&self, packet: Bytes, outbound: bool) {
+        if !outbound && !self.accept_inbound(&packet) {
+            return;
+        }
         self.handshake
             .send_modify(|state| state.observe(&packet, outbound));
         if self.handshake.borrow().failed {
@@ -440,6 +488,7 @@ impl Drop for Flow {
             remote_addr = %self.remote,
             flow_queue_full_drops = self.queue_full_drops.load(Ordering::Relaxed),
             flow_pending_cap_drops = self.pending_cap_drops.load(Ordering::Relaxed),
+            flow_ignored_closes = self.ignored_closes.load(Ordering::Relaxed),
             "FakeTCP flow receive stats"
         );
     }
@@ -1945,6 +1994,97 @@ mod tests {
         })
         .await
         .expect("capture cancellation must release driver");
+    }
+
+    /// An established active flow. The peer's next sequence number is 11.
+    async fn established_flow() -> (
+        Arc<MockTun>,
+        flume::Sender<Bytes>,
+        Arc<Capture>,
+        Arc<Flow>,
+        stack::Socket,
+    ) {
+        let (tun, send) = MockTun::new();
+        let (capture, flow) = Capture::new(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            None,
+            Some("192.0.2.1:10000".parse().unwrap()),
+        );
+        let flow = flow.unwrap();
+        send.send(outgoing(89, 0, TCP_FLAG_SYN)).unwrap();
+        send.send(packet(10, 90, TCP_FLAG_SYN | TCP_FLAG_ACK, None))
+            .unwrap();
+        let socket = flow.established().await.unwrap();
+        (tun, send, capture, flow, socket)
+    }
+
+    #[tokio::test]
+    async fn established_flow_ignores_out_of_window_rst_and_fin() {
+        let (tun, send, _capture, flow, socket) = established_flow().await;
+        let first = envelope(b"first");
+        send.send(packet(11, 90, TCP_FLAG_ACK, Some(&first)))
+            .unwrap();
+        let next = 11 + first.len() as u32;
+        // Spoofed with guessed sequence numbers: far ahead, far behind, just
+        // outside the window, and data far ahead followed by a RST that
+        // would only fit if that data had carried the window along.
+        let far = next.wrapping_add(0x4000_0000);
+        let spoofed = envelope(b"spoofed");
+        for segment in [
+            packet(far, 90, TCP_FLAG_RST, None),
+            packet(
+                next.wrapping_sub(0x4000_0000),
+                90,
+                TCP_FLAG_FIN | TCP_FLAG_ACK,
+                None,
+            ),
+            packet(next.wrapping_add(CLOSE_WINDOW), 90, TCP_FLAG_RST, None),
+            packet(far, 90, TCP_FLAG_ACK, Some(&spoofed)),
+            packet(
+                far.wrapping_add(spoofed.len() as u32),
+                90,
+                TCP_FLAG_RST,
+                None,
+            ),
+        ] {
+            send.send(segment).unwrap();
+        }
+        tun.handled(8).await;
+        assert!(!flow.handshake.borrow().failed);
+        assert!(socket.validate_write(1).is_ok());
+        assert_eq!(flow.ignored_closes.load(Ordering::Relaxed), 4);
+        assert_eq!(*flow.receive_next.lock().unwrap(), Some(next));
+
+        // The peer's own RST carries its next sequence number.
+        send.send(packet(next, 90, TCP_FLAG_RST, None)).unwrap();
+        tun.handled(9).await;
+        assert!(flow.handshake.borrow().failed);
+        assert!(flow.sender.lock().unwrap().is_none());
+        assert!(socket.validate_write(1).is_err());
+    }
+
+    #[tokio::test]
+    async fn decoy_fin_closes_after_data_moved_the_window_on() {
+        let (tun, send, _capture, flow, socket) = established_flow().await;
+        let large = envelope(&[7; 60_000]);
+        let mut seq = 11_u32;
+        for _ in 0..6 {
+            send.send(packet(seq, 90, TCP_FLAG_ACK, Some(&large)))
+                .unwrap();
+            seq += large.len() as u32;
+        }
+        tun.handled(8).await;
+        assert_eq!(*flow.receive_next.lock().unwrap(), Some(seq));
+        assert!(seq - 11 > CLOSE_WINDOW);
+        assert!(socket.validate_write(1).is_ok());
+        // The peer's kernel decoy never sends data, so its FIN sits right
+        // after its SYN, far behind the raw data.
+        send.send(packet(11, 90, TCP_FLAG_FIN | TCP_FLAG_ACK, None))
+            .unwrap();
+        tun.handled(9).await;
+        assert!(flow.handshake.borrow().failed);
+        assert!(socket.validate_write(1).is_err());
     }
 
     #[test]
