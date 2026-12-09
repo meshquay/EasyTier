@@ -144,6 +144,14 @@ impl PeerMap {
         peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
     }
 
+    /// A live connection to `peer_id` other than a UDP hole punch.
+    pub(crate) fn has_peer_beyond_udp_punch(&self, peer_id: PeerId) -> bool {
+        peer_id == self.my_peer_id
+            || self
+                .get_peer_by_id(peer_id)
+                .is_some_and(|peer| peer.has_conn_beyond_udp_punch())
+    }
+
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {
         self.get_peer_by_id(peer_id)
             .is_some_and(|peer| peer.has_direct_attached_conn())
@@ -196,7 +204,7 @@ impl PeerMap {
         if matches!(policy, NextHopPolicy::LeastHop)
             && self
                 .get_peer_by_id(dst_peer_id)
-                .is_some_and(|peer| peer.has_live_conns())
+                .is_some_and(|peer| peer.carries_data())
         {
             return Some(dst_peer_id);
         }
@@ -305,7 +313,7 @@ impl PeerMap {
     pub async fn list_peers_with_conn(&self) -> Vec<PeerId> {
         let mut ret = Vec::new();
         for item in self.peer_map.iter() {
-            if item.value().has_live_conns() {
+            if item.value().carries_data() {
                 ret.push(*item.key());
             }
         }
