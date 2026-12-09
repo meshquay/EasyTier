@@ -1665,6 +1665,71 @@ mod tests {
     }
 
     #[test]
+    fn faketcp_cli_takes_the_flag_bare_or_with_a_value_and_the_tuning_flags() {
+        let flags = |argv: &[&str]| {
+            let argv = std::iter::once("easytier-core").chain(argv.iter().copied());
+            let matches = cli_command().try_get_matches_from(argv).unwrap();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap();
+            cli.network_options.flags = flags_from(&matches).unwrap();
+            let config = TomlConfigLoader::new_from_str("").unwrap();
+            cli.network_options.merge_into(&config).unwrap();
+            config.get_flags()
+        };
+        // The gateway passes the value as its own argument
+        // (`--enable-faketcp-hole-punching true`), next to `--mtu 1260`.
+        for (argv, expected) in [
+            (&["--enable-faketcp-hole-punching"][..], true),
+            (&["--enable-faketcp-hole-punching", "true"], true),
+            (&["--enable-faketcp-hole-punching", "false"], false),
+            (&["--enable-faketcp-hole-punching=true"], true),
+            (&["--enable-faketcp-hole-punching=false"], false),
+            (&["--enable-faketcp-hole-punching", "--mtu", "1260"], true),
+            (
+                &["--enable-faketcp-hole-punching", "true", "--mtu", "1260"],
+                true,
+            ),
+            (&["--mtu", "1260", "--enable-faketcp-hole-punching"], true),
+        ] {
+            let flags = flags(argv);
+            assert_eq!(flags.enable_faketcp_hole_punching, expected, "{argv:?}");
+            if argv.contains(&"--mtu") {
+                assert_eq!(flags.mtu, 1260, "{argv:?}");
+            }
+        }
+
+        let defaults = flags(&[]);
+        assert!(!defaults.enable_faketcp_hole_punching);
+        assert!(!defaults.faketcp_fec);
+        assert!(!defaults.faketcp_pacer);
+        assert!(!defaults.faketcp_spray);
+        assert!(!defaults.faketcp_sweep);
+        assert_eq!(defaults.faketcp_spray_ttl, 0);
+        assert_eq!(defaults.faketcp_tx_copies, 2);
+        assert_eq!(defaults.faketcp_tx_spacing_ms, 2);
+
+        let tuned = flags(&[
+            "--faketcp-fec",
+            "--faketcp-pacer",
+            "true",
+            "--faketcp-spray",
+            "--faketcp-sweep=true",
+            "--faketcp-spray-ttl",
+            "6",
+            "--faketcp-tx-copies",
+            "1",
+            "--faketcp-tx-spacing-ms",
+            "5",
+        ]);
+        assert!(tuned.faketcp_fec);
+        assert!(tuned.faketcp_pacer);
+        assert!(tuned.faketcp_spray);
+        assert!(tuned.faketcp_sweep);
+        assert_eq!(tuned.faketcp_spray_ttl, 6);
+        assert_eq!(tuned.faketcp_tx_copies, 1);
+        assert_eq!(tuned.faketcp_tx_spacing_ms, 5);
+    }
+
+    #[test]
     fn test_parse_listeners() {
         type IpSchemeMap = fn(&IpScheme) -> String;
 
