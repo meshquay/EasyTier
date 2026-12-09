@@ -283,6 +283,7 @@ impl Subscriber for LogTap {
 }
 
 /// An in-memory tunnel that claims to send to `remote`, and the far end of it.
+/// Pacing is on for it, as the `faketcp_pacer` flag would set it.
 fn tunnel_to(remote: SocketAddr) -> (MpscTunnel<RingTunnel>, SplitTunnel) {
     let (near, far) = create_ring_socket_pair(RING_TUNNEL_CAP);
     let info = TunnelInfo {
@@ -291,9 +292,11 @@ fn tunnel_to(remote: SocketAddr) -> (MpscTunnel<RingTunnel>, SplitTunnel) {
         remote_addr: Some(format!("faketcp://{remote}").parse().unwrap()),
         resolved_remote_addr: None,
     };
-    let tunnel = MpscTunnel::new(
+    let tunnel = MpscTunnel::with_pacing(
         RingTunnel::new(near, Some(info)),
         Some(Duration::from_secs(7)),
+        false,
+        true,
     );
     (tunnel, RingTunnel::new(far, None).split())
 }

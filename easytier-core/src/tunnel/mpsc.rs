@@ -23,7 +23,7 @@ use crate::{
     proto::common::TunnelInfo,
     tunnel::{
         Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        pacer::{Pacer, SUSPEND_DURATION, Verdict, path_loss},
+        pacer::{Pacer, SUSPEND_DURATION, Verdict, pacing_enabled, path_loss},
     },
 };
 
@@ -331,9 +331,23 @@ impl<T: Tunnel> MpscTunnel<T> {
     }
 
     fn new_inner(tunnel: T, send_timeout: Option<Duration>, connection: bool) -> Self {
+        Self::with_pacing(tunnel, send_timeout, connection, pacing_enabled())
+    }
+
+    /// `pacing` decides for the life of the tunnel whether it may pace. When
+    /// it may not, it has no remote address to read loss for, so the forward
+    /// task never waits and never holds a packet back.
+    pub(super) fn with_pacing(
+        tunnel: T,
+        send_timeout: Option<Duration>,
+        connection: bool,
+        pacing: bool,
+    ) -> Self {
         let (sender, mut rx) = MpscTunnelReceiver::channel(connection);
         let (stream, mut sink) = tunnel.split();
-        let remote = tunnel.info().as_ref().and_then(remote_socket_addr);
+        let remote = pacing
+            .then(|| tunnel.info().as_ref().and_then(remote_socket_addr))
+            .flatten();
         let mut pacing = Pacing::new(remote, &sender);
 
         let task = tokio::spawn(async move {
@@ -676,15 +690,42 @@ mod tests {
     }
 
     /// An in-memory tunnel that claims to send to `remote`, and the far end
-    /// of it.
+    /// of it. Pacing is on for it, as the `faketcp_pacer` flag would set it.
     fn tunnel_to(remote: SocketAddr) -> (MpscTunnel<RingTunnel>, SplitTunnel) {
+        tunnel_with_pacing(remote, true)
+    }
+
+    fn tunnel_with_pacing(
+        remote: SocketAddr,
+        pacing: bool,
+    ) -> (MpscTunnel<RingTunnel>, SplitTunnel) {
         let (near, far) = create_ring_socket_pair(RING_TUNNEL_CAP);
         let info = info(Some(&format!("faketcp://{remote}")), None);
-        let tunnel = MpscTunnel::new(
+        let tunnel = MpscTunnel::with_pacing(
             RingTunnel::new(near, Some(info)),
             Some(Duration::from_secs(7)),
+            false,
+            pacing,
         );
         (tunnel, RingTunnel::new(far, None).split())
+    }
+
+    #[test]
+    fn pacing_is_off_unless_configured() {
+        // No test turns the process-wide switch on; tunnels opt in above.
+        assert!(!pacing_enabled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_passes_straight_through_while_pacing_is_off() {
+        let remote = "203.0.113.25:11010".parse().unwrap();
+        let (tunnel, mut far) = tunnel_with_pacing(remote, false);
+
+        // Loss far above the threshold changes nothing on a tunnel that may
+        // not pace.
+        stream_with_loss(&tunnel, &mut far, remote, 0.2).await;
+        let arrivals = burst_arrivals(&tunnel, &mut far, LONG_BURST).await;
+        assert!(arrivals.iter().all(Duration::is_zero), "{arrivals:?}");
     }
 
     /// Carries a packet every 10 ms for two seconds, as a stream does

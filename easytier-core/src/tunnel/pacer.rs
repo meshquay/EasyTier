@@ -14,8 +14,20 @@
 //!
 //! [`Pacer`] only decides. It reads no clock and does no I/O: the forward
 //! task passes the current time in and does the sleeping.
+//!
+//! Pacing as a whole is off unless [`set_pacing_enabled`] turned it on (the
+//! `faketcp_pacer` flag): a tunnel created while it is off never consults the
+//! pacer and forwards exactly as before.
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::foundation::time::Instant;
 
@@ -100,6 +112,21 @@ impl LossBoard {
 }
 
 static LOSS_BOARD: Mutex<LossBoard> = Mutex::new(LossBoard::new());
+
+static PACING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Lets tunnels created from now on pace bursts while their path reports
+/// loss. Off by default; an instance sets it from its `faketcp_pacer` flag.
+pub fn set_pacing_enabled(enabled: bool) {
+    if PACING_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        tracing::info!(enabled, "tunnel pacing configured");
+    }
+}
+
+/// Whether tunnels created now may pace.
+pub(super) fn pacing_enabled() -> bool {
+    PACING_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Publishes the wire loss the receiver last reported for the path to
 /// `remote`, as a fraction from 0.0 to 1.0. Tunnels sending to that address
