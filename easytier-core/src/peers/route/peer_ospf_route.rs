@@ -347,8 +347,8 @@ impl OspfRouteTable {
                     continue;
                 };
 
-                let cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as usize
-                    + avoid_relay_cost;
+                let cost =
+                    cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as usize + avoid_relay_cost;
 
                 graph.add_edge(*src_node_idx, *dst_node_idx, cost);
             }
