@@ -355,7 +355,7 @@ where
             .map(|route| route.peer_id)
             .collect::<Vec<_>>();
         // Giga: no direct connection attempts towards peers that are not
-        // entitled to direct TCP.
+        // entitled to direct links.
         let mut peers = Vec::with_capacity(candidates.len());
         for peer_id in candidates {
             if data
@@ -1582,13 +1582,24 @@ mod entitlement_tests {
         let (unentitled, _) = start_credential_node(&b, &["ordinary"]).await;
         let (entitled, _) =
             start_credential_node(&b, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
-        for client in [&a, &unentitled, &entitled] {
+        let (server, _) = connect(
+            &a,
+            PeerConnectionOrigin::Manual,
+            &b,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        server.unwrap();
+        // An unentitled credential cannot hold any gated link, so both
+        // credential peers use ungated in-process attached links.
+        for client in [&unentitled, &entitled] {
             let (server, _) = connect(
                 client,
-                PeerConnectionOrigin::Manual,
+                PeerConnectionOrigin::Attached,
                 &b,
-                PeerConnectionOrigin::Listener,
-                "udp",
+                PeerConnectionOrigin::Attached,
+                "ring",
             )
             .await;
             server.unwrap();

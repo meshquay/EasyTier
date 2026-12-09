@@ -199,10 +199,12 @@ fn random_peer_id() -> PeerId {
     }
 }
 
-/// Giga: a credential peer may use direct TCP links (plain TCP and FakeTCP,
-/// dialed, accepted or hole-punched), the direct connector and TCP hole
-/// punching only when its credential carries this group. Peers that are not
-/// credential peers (admins, shared nodes) are not restricted.
+/// Giga: a credential peer may hold direct links of any transport (TCP,
+/// FakeTCP, UDP, ...; dialed, accepted or hole-punched), and may use the
+/// direct connector and TCP hole punching, only when its credential carries
+/// this group. The name predates the UDP gate and is kept because admins issue
+/// credentials with it. Peers that are not credential peers (admins, shared
+/// nodes) are not restricted.
 pub const DIRECT_TCP_ENTITLEMENT_GROUP: &str = "easytier:direct-tcp";
 
 fn direct_tcp_entitlement_allowed(is_credential_peer: bool, groups: &[String]) -> bool {
@@ -244,29 +246,26 @@ impl DirectTcpEntitlement for PeerManagerCore {
     }
 }
 
-/// Whether a credential peer's link needs [`DIRECT_TCP_ENTITLEMENT_GROUP`]
-/// before it is admitted. Links punched by the TCP hole-punch engine always
-/// do, whatever their transport label. Otherwise plain TCP (`tcp`) and every
-/// FakeTCP link (`faketcp_<driver>`, e.g. `faketcp_windivert`) do, both on
-/// links accepted by a listener and on links the direct connector dials.
-/// Links the operator configured (manual connectors) and in-process attached
-/// ring links do not.
+/// Whether a credential peer's link of this origin needs
+/// [`DIRECT_TCP_ENTITLEMENT_GROUP`] before it is admitted.
 ///
-/// UDP links (`udp`, `wg`, `quic`, UDP hole punching) and WebSocket links stay
-/// ungated, as in Giga's 2.6.3 fork. Gating UDP direct links is a later owner
-/// decision (FakeTCP port plan, section 5.4).
-pub(crate) fn tunnel_requires_direct_tcp_entitlement(
-    tunnel_type: &str,
-    origin: PeerConnectionOrigin,
-) -> bool {
+/// Deny by default: every direct link does, whatever its transport (`tcp`,
+/// `udp`, every `faketcp_<driver>`, `ws`, `wg`, `quic`, and types added
+/// later), on links accepted by a listener, dialed by the direct connector or
+/// punched by either hole-punch engine. Giga's 2.6.3 fork gated only `tcp`;
+/// a reviewer found a credential without the group could still join over UDP.
+/// Relayed traffic is not a link and is not admitted here.
+///
+/// Not gated: links this node dialed because the operator configured them
+/// (manual connectors; the accepting side still checks), and in-process
+/// attached ring links.
+pub(crate) fn link_requires_direct_tcp_entitlement(origin: PeerConnectionOrigin) -> bool {
     match origin {
         PeerConnectionOrigin::Manual | PeerConnectionOrigin::Attached => false,
-        PeerConnectionOrigin::TcpHolePunch => true,
         PeerConnectionOrigin::Direct
         | PeerConnectionOrigin::Listener
-        | PeerConnectionOrigin::UdpHolePunch => {
-            tunnel_type == "tcp" || tunnel_type.starts_with("faketcp")
-        }
+        | PeerConnectionOrigin::TcpHolePunch
+        | PeerConnectionOrigin::UdpHolePunch => true,
     }
 }
 
@@ -1674,14 +1673,18 @@ impl PeerManagerCore {
         }
     }
 
-    /// Giga: whether `peer_id` may use direct TCP with this node (direct
-    /// connector, TCP hole punching, direct TCP and FakeTCP links).
+    /// Giga: whether `peer_id` may use direct links with this node (direct
+    /// connector, TCP hole punching, direct links of any transport).
     ///
-    /// Peers that are not credential peers are allowed. A credential peer
-    /// needs [`DIRECT_TCP_ENTITLEMENT_GROUP`] among its route groups and, when
-    /// its public key is known, a credential for that key that is still
-    /// trusted and unexpired. Unknown, revoked and expired credentials are
-    /// denied.
+    /// Peers that are not credential peers are allowed. That includes a peer
+    /// id this node knows nothing about yet (no connection, no route entry),
+    /// so RPC gates must not rely on this alone for unknown callers; the link
+    /// admission check in `ensure_direct_tcp_admission` is the binding one.
+    ///
+    /// A credential peer needs [`DIRECT_TCP_ENTITLEMENT_GROUP`] among its
+    /// route groups and, when its public key is known, a credential for that
+    /// key that is still trusted and unexpired. Unknown, revoked and expired
+    /// credentials are denied.
     pub async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
         let route_info = self.route.get_peer_info(peer_id).await;
         let is_credential_peer = matches!(
@@ -2215,9 +2218,10 @@ impl PeerConnectionAdmission {
         credential_has_direct_tcp_entitlement(credential.as_ref(), current_unix_time())
     }
 
-    /// Giga: refuse a direct TCP or FakeTCP link from a credential peer whose
+    /// Giga: refuse a direct link (any transport) from a credential peer whose
     /// credential (looked up by the Noise static key proven in the handshake)
-    /// does not carry [`DIRECT_TCP_ENTITLEMENT_GROUP`].
+    /// does not carry [`DIRECT_TCP_ENTITLEMENT_GROUP`]. This check is bound to
+    /// the handshake, unlike the caller id the RPC-level gates see.
     async fn ensure_direct_tcp_admission(
         &self,
         conn: &PeerConn,
@@ -2232,7 +2236,7 @@ impl PeerConnectionAdmission {
             .as_ref()
             .map(|info| info.tunnel_type.as_str())
             .unwrap_or_default();
-        if !tunnel_requires_direct_tcp_entitlement(tunnel_type, origin) {
+        if !link_requires_direct_tcp_entitlement(origin) {
             return Ok(());
         }
         let network_name = conn.get_network_identity().network_name;
@@ -2251,7 +2255,7 @@ impl PeerConnectionAdmission {
             tunnel_type,
             ?origin,
             required_group = DIRECT_TCP_ENTITLEMENT_GROUP,
-            "direct TCP link refused: credential lacks the entitlement"
+            "direct link refused: credential lacks the entitlement"
         );
         Err(Error::SecretKeyError(
             "direct TCP entitlement denied".to_string(),
@@ -5242,54 +5246,24 @@ pub(crate) mod direct_tcp_entitlement_tests {
     }
 
     #[test]
-    fn tunnel_entitlement_rule_covers_tcp_and_every_faketcp_driver() {
-        for origin in [PeerConnectionOrigin::Listener, PeerConnectionOrigin::Direct] {
-            for tunnel_type in [
-                "tcp",
-                "faketcp",
-                "faketcp_windivert",
-                "faketcp_pnet",
-                "faketcp_linux_bpf",
-            ] {
-                assert!(
-                    tunnel_requires_direct_tcp_entitlement(tunnel_type, origin),
-                    "{tunnel_type} over {origin:?} must be gated"
-                );
-            }
-            // UDP-based and WebSocket links stay ungated (FakeTCP port plan 5.4).
-            for tunnel_type in ["udp", "ws", "wss", "wg", "quic", "ring", "unix", ""] {
-                assert!(
-                    !tunnel_requires_direct_tcp_entitlement(tunnel_type, origin),
-                    "{tunnel_type} over {origin:?} must not be gated"
-                );
-            }
+    fn entitlement_rule_gates_every_direct_origin() {
+        for origin in [
+            PeerConnectionOrigin::Listener,
+            PeerConnectionOrigin::Direct,
+            PeerConnectionOrigin::TcpHolePunch,
+            PeerConnectionOrigin::UdpHolePunch,
+        ] {
+            assert!(
+                link_requires_direct_tcp_entitlement(origin),
+                "{origin:?} must be gated"
+            );
         }
-    }
-
-    #[test]
-    fn tunnel_entitlement_rule_follows_connection_origin() {
-        for tunnel_type in ["tcp", "faketcp_windivert", "udp", "ws", "unlabelled"] {
-            assert!(tunnel_requires_direct_tcp_entitlement(
-                tunnel_type,
-                PeerConnectionOrigin::TcpHolePunch
-            ));
-            assert!(!tunnel_requires_direct_tcp_entitlement(
-                tunnel_type,
-                PeerConnectionOrigin::Manual
-            ));
-            assert!(!tunnel_requires_direct_tcp_entitlement(
-                tunnel_type,
-                PeerConnectionOrigin::Attached
-            ));
+        for origin in [PeerConnectionOrigin::Manual, PeerConnectionOrigin::Attached] {
+            assert!(
+                !link_requires_direct_tcp_entitlement(origin),
+                "{origin:?} must not be gated"
+            );
         }
-        assert!(tunnel_requires_direct_tcp_entitlement(
-            "tcp",
-            PeerConnectionOrigin::UdpHolePunch
-        ));
-        assert!(!tunnel_requires_direct_tcp_entitlement(
-            "udp",
-            PeerConnectionOrigin::UdpHolePunch
-        ));
     }
 
     struct TypedTunnel {
@@ -5411,15 +5385,23 @@ pub(crate) mod direct_tcp_entitlement_tests {
         );
     }
 
+    /// Every transport label the tree produces, plus one it does not yet.
+    const LINK_TYPES: [&str; 9] = [
+        "tcp",
+        "udp",
+        "faketcp_windivert",
+        "faketcp_pnet",
+        "faketcp_linux_bpf",
+        "ws",
+        "wg",
+        "quic",
+        "some-future-transport",
+    ];
+
     #[tokio::test]
-    async fn admission_refuses_unentitled_credential_on_tcp_and_faketcp_links() {
+    async fn admission_refuses_unentitled_credential_on_every_link_type() {
         let admin = start_admin(1).await;
-        for tunnel_type in [
-            "tcp",
-            "faketcp_windivert",
-            "faketcp_pnet",
-            "faketcp_linux_bpf",
-        ] {
+        for tunnel_type in LINK_TYPES {
             let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
             let (server, _) = connect(
                 &node,
@@ -5447,26 +5429,24 @@ pub(crate) mod direct_tcp_entitlement_tests {
         assert_entitlement_denied(server, "TCP hole-punched link");
         node.clear_resources().await;
 
-        // UDP links stay ungated (FakeTCP port plan 5.4).
         let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
         let (server, _) = connect(
             &node,
-            PeerConnectionOrigin::Manual,
+            PeerConnectionOrigin::UdpHolePunch,
             &admin,
-            PeerConnectionOrigin::Listener,
+            PeerConnectionOrigin::UdpHolePunch,
             "udp",
         )
         .await;
-        server.expect("UDP link from an unentitled credential stays admitted");
-        assert!(admin.get_peer_map().has_peer(node.my_peer_id()));
+        assert_entitlement_denied(server, "UDP hole-punched link");
         node.clear_resources().await;
         admin.clear_resources().await;
     }
 
     #[tokio::test]
-    async fn admission_accepts_entitled_credential_on_tcp_and_faketcp_links() {
+    async fn admission_accepts_entitled_credential_on_every_link_type() {
         let admin = start_admin(2).await;
-        for tunnel_type in ["tcp", "faketcp_windivert"] {
+        for tunnel_type in LINK_TYPES {
             let (node, _) =
                 start_credential_node(&admin, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
             let (server, client) = connect(
@@ -5552,6 +5532,18 @@ pub(crate) mod direct_tcp_entitlement_tests {
         assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
         node.clear_resources().await;
 
+        let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+        let (_, client) = connect(
+            &admin,
+            PeerConnectionOrigin::Direct,
+            &node,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        assert_entitlement_denied(client, "admin dialing an unentitled credential over UDP");
+        node.clear_resources().await;
+
         // Links the operator configured are not gated on the dialing side.
         let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
         let (_, client) = connect(
@@ -5588,6 +5580,8 @@ pub(crate) mod direct_tcp_entitlement_tests {
             start_credential_node(&admin, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
         let (unentitled, _) = start_credential_node(&admin, &["ordinary"]).await;
         let other_admin = start_admin(7).await;
+        // An unentitled credential cannot hold any gated link, so all three
+        // use ungated in-process attached links.
         for (node, label) in [
             (&entitled, "entitled credential"),
             (&unentitled, "unentitled credential"),
@@ -5595,10 +5589,10 @@ pub(crate) mod direct_tcp_entitlement_tests {
         ] {
             let (server, _) = connect(
                 node,
-                PeerConnectionOrigin::Manual,
+                PeerConnectionOrigin::Attached,
                 &admin,
-                PeerConnectionOrigin::Listener,
-                "udp",
+                PeerConnectionOrigin::Attached,
+                "ring",
             )
             .await;
             server.expect(label);

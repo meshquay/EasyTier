@@ -952,7 +952,7 @@ async fn create_generated_credential_config_with_groups(
 
 /// Giga: for five seconds the credential peer stays out of the admin's routes
 /// and unreachable from it.
-async fn assert_direct_tcp_credential_rejected_stably(
+async fn assert_direct_link_credential_rejected_stably(
     network: &TestNetwork,
     admin_inst: &Instance,
     credential_peer_id: u32,
@@ -968,7 +968,7 @@ async fn assert_direct_tcp_credential_rejected_stably(
         );
         assert!(
             !ping_test(network.namespace("ns_adm"), credential_ip, None).await,
-            "admin should not reach {label} over denied direct TCP"
+            "admin should not reach {label} over a denied direct link"
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -1269,12 +1269,107 @@ async fn credential_direct_tcp_denies_credential_without_entitlement_group() {
     cred_inst.run().await.unwrap();
     cred_inst.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
 
-    assert_direct_tcp_credential_rejected_stably(
+    assert_direct_link_credential_rejected_stably(
         &network,
         &admin_inst,
         cred_inst.peer_id(),
         "10.144.144.2",
         "unentitled credential",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: the entitlement gates every direct transport, not only TCP. A
+/// credential with the group joins over UDP.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_udp_requires_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_entitled_udp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("udp://10.1.1.1:11010".parse().unwrap());
+
+    let cred_peer_id = cred_inst.peer_id();
+    wait_for_condition(
+        || async {
+            admin_inst
+                .get_core_instance()
+                .route_snapshots()
+                .await
+                .iter()
+                .any(|r| r.peer_id == cred_peer_id)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_ping_reachability(
+        network.namespace("ns_adm"),
+        "10.144.144.2",
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: a credential without the entitlement group is refused on a UDP link
+/// too (Giga's 2.6.3 fork gated only TCP).
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_udp_denies_credential_without_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config_with_groups(
+        &admin_inst,
+        vec!["ordinary".to_string()],
+        "cred_unentitled_udp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("udp://10.1.1.1:11010".parse().unwrap());
+
+    assert_direct_link_credential_rejected_stably(
+        &network,
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "unentitled credential over UDP",
     )
     .await;
 
@@ -1318,7 +1413,7 @@ async fn credential_direct_tcp_denies_revoked_credential_before_first_connection
     cred_inst.run().await.unwrap();
     cred_inst.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
 
-    assert_direct_tcp_credential_rejected_stably(
+    assert_direct_link_credential_rejected_stably(
         &network,
         &admin_inst,
         cred_inst.peer_id(),
