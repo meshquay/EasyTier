@@ -464,6 +464,64 @@ async fn attached_secure_links_carry_a_noise_session() {
 ///   never trusted for FakeTCP);
 /// - A naming relay B itself: B drops the packet instead of forwarding it
 ///   under its own link session, so C never takes it as authenticated by B.
+/// Giga (RS-1, part 2a): honest secure-mode route sync still converges with
+/// the sender check on (a sync whose body names another node than the sender
+/// the link proves is refused): two nodes first, then a third behind the
+/// second, which A learns through B.
+#[tokio::test]
+async fn honest_secure_route_sync_converges_on_two_and_three_nodes() {
+    use crate::peers::{
+        PeerConnectionOrigin,
+        peer_manager::direct_tcp_entitlement_tests::{connect, start_admin, wait_until},
+    };
+
+    let a = start_admin(96).await;
+    let b = start_admin(97).await;
+    let (ab, _) = connect(
+        &a,
+        PeerConnectionOrigin::Manual,
+        &b,
+        PeerConnectionOrigin::Listener,
+        "udp",
+    )
+    .await;
+    ab.unwrap();
+    let (a_id, b_id) = (a.my_peer_id(), b.my_peer_id());
+    wait_until("A and B to hold each other's route info", || {
+        let (a, b) = (a.clone(), b.clone());
+        async move {
+            a.get_route().get_peer_info(b_id).await.is_some()
+                && b.get_route().get_peer_info(a_id).await.is_some()
+        }
+    })
+    .await;
+
+    let c = start_admin(98).await;
+    let (bc, _) = connect(
+        &b,
+        PeerConnectionOrigin::Manual,
+        &c,
+        PeerConnectionOrigin::Listener,
+        "udp",
+    )
+    .await;
+    bc.unwrap();
+    let c_id = c.my_peer_id();
+    wait_until("A and C to know each other through B", || {
+        let (a, c) = (a.clone(), c.clone());
+        async move {
+            a.get_route().get_next_hop(c_id).await == Some(b_id)
+                && c.get_route().get_next_hop(a_id).await == Some(b_id)
+                && a.get_route().get_peer_info(c_id).await.is_some()
+                && c.get_route().get_peer_info(a_id).await.is_some()
+        }
+    })
+    .await;
+    for core in [a, b, c] {
+        core.clear_resources().await;
+    }
+}
+
 #[tokio::test]
 async fn secure_peer_rpc_carries_the_transport_authenticated_sender() {
     use crate::peers::{

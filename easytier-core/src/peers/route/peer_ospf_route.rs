@@ -929,10 +929,13 @@ struct SyncedRouteInfo {
     // reachability, but excluded from forwarding until owner election selects them.
     suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
 
-    // Giga (RS-1): route entries skipped as duplicated peer ids, and one
-    // WARN per sender and interval.
+    // Giga (RS-1): route entries skipped as duplicated peer ids, route syncs
+    // refused because the body names another sender than the transport
+    // proved, and one WARN per sender and interval for each.
     duplicate_id_entries_skipped: AtomicU64,
     duplicate_id_warns: PeerWarnLimiter,
+    sender_mismatches: AtomicU64,
+    sender_mismatch_warns: PeerWarnLimiter,
     // Giga (RS-1): incoming connection rows for this node's own id that
     // claimed a newer version (every such row is skipped).
     own_conn_info_skipped: AtomicU64,
@@ -1410,6 +1413,20 @@ impl SyncedRouteInfo {
             );
         }
         false
+    }
+
+    /// Giga (RS-1): counts a route sync refused because its body names
+    /// `named` while the transport proved `authenticated` sent it.
+    fn note_sender_mismatch(&self, authenticated: PeerId, named: PeerId) {
+        let refused = self.sender_mismatches.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.sender_mismatch_warns.allow(authenticated) {
+            tracing::warn!(
+                authenticated,
+                named,
+                refused,
+                "route sync refused: the sender id is not the authenticated sender"
+            );
+        }
     }
 
     fn update_peer_infos(
@@ -2543,6 +2560,8 @@ impl PeerRouteServiceImpl {
                 ),
                 duplicate_id_entries_skipped: AtomicU64::new(0),
                 duplicate_id_warns: PeerWarnLimiter::default(),
+                sender_mismatches: AtomicU64::new(0),
+                sender_mismatch_warns: PeerWarnLimiter::default(),
                 own_conn_info_skipped: AtomicU64::new(0),
                 version: AtomicVersion::new(),
             },
@@ -3811,6 +3830,23 @@ impl OspfRouteRpc for RouteSessionManager {
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
         let from_peer_id = request.my_peer_id;
+        // Giga (RS-1): honest senders, 2.6.3 and 2.7.1 alike, name themselves
+        // in both the packet header and the body, so a body naming another
+        // node than the sender the transport proved is forged. Without a
+        // proved sender (a foreign-network entry, a relayed or latency-first
+        // path, a 2.6.3 relay) the sync is served as before.
+        if let Some(authenticated) = ctrl.authenticated_peer_id()
+            && authenticated != from_peer_id
+        {
+            if let Some(service_impl) = self.service_impl.upgrade() {
+                service_impl
+                    .synced_route_info
+                    .note_sender_mismatch(authenticated, from_peer_id);
+            }
+            return Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+                "route sync sender id does not match the authenticated sender"
+            )));
+        }
         let from_session_id = request.my_session_id;
         let is_initiator = request.is_initiator;
         let peer_infos = request.peer_infos.map(|x| x.items);
@@ -6841,6 +6877,78 @@ mod tests {
             service_impl.on_duplicate_peer_id_reply(2, &session);
         }
         assert!(session.need_sync_initiator_info.load(Ordering::Relaxed));
+    }
+
+    /// Giga (RS-1, part 2): the attack shape. Admin neighbour 2, whose packets
+    /// the transport proves, names an id it is not (7, which has no link). The
+    /// sync is refused before any session or entry is made, and counted.
+    #[tokio::test]
+    async fn route_sync_naming_another_sender_than_the_authenticated_one_is_refused() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let entry = RoutePeerInfo {
+            peer_id: 9,
+            version: 5,
+            ..Default::default()
+        };
+        let (ctrl, request) = route_sync_call(Some(2), 7, vec![entry]);
+        assert!(
+            route
+                .session_mgr
+                .sync_route_info(ctrl, request)
+                .await
+                .is_err()
+        );
+        assert!(route.service_impl.get_session(7).is_none());
+        assert!(stored_route_info(&route, 9).is_none());
+        assert_eq!(
+            route
+                .service_impl
+                .synced_route_info
+                .sender_mismatches
+                .load(Ordering::Relaxed),
+            1
+        );
+        route.stop().await;
+    }
+
+    /// Giga (RS-1, part 2): an honest route sync from direct neighbour 2,
+    /// shaped as a 2.6.3 node sends it (its own id in header and body, only
+    /// fields 2.6.3 knows, so the Giga fields are absent from the bytes), is
+    /// accepted both when the link proves the sender and when nothing does
+    /// (a 2.6.3 relay or latency-first path, a foreign-network entry).
+    #[tokio::test]
+    async fn honest_263_shaped_route_sync_is_accepted_with_or_without_a_proved_sender() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        for (authenticated, version) in [(Some(2), 1), (None, 2)] {
+            let info = RoutePeerInfo {
+                peer_id: 2,
+                peer_route_id: 200,
+                version,
+                hostname: Some("peer-2".to_owned()),
+                ..Default::default()
+            };
+            let (ctrl, request) = route_sync_call(authenticated, 2, vec![info]);
+            let response = route
+                .session_mgr
+                .sync_route_info(ctrl, request)
+                .await
+                .unwrap();
+            assert_eq!(response.error, None, "{authenticated:?}");
+            assert_eq!(
+                stored_route_info(&route, 2).unwrap().version,
+                version,
+                "{authenticated:?}"
+            );
+        }
+        let synced = &route.service_impl.synced_route_info;
+        assert_eq!(synced.sender_mismatches.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            synced.duplicate_id_entries_skipped.load(Ordering::Relaxed),
+            0
+        );
+        route.stop().await;
     }
 
     #[test]
