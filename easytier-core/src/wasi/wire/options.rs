@@ -36,6 +36,12 @@ pub(crate) fn encode_tcp_connect_options(options: &TcpConnectOptions) -> io::Res
     encoded.push(match options.purpose {
         TcpSocketPurpose::DirectConnect => 0,
         TcpSocketPurpose::FakeTcp => 1,
+        TcpSocketPurpose::FakeTcpHolePunch => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WASI host does not support FakeTCP hole punching",
+            ));
+        }
         TcpSocketPurpose::HolePunch => 2,
         TcpSocketPurpose::ManualConnect => 3,
         TcpSocketPurpose::ProxyNat => 4,
@@ -93,6 +99,12 @@ pub(crate) fn encode_tcp_listen_options(options: &TcpListenOptions) -> io::Resul
     encoded.push(match options.purpose {
         TcpListenPurpose::DirectConnect => 0,
         TcpListenPurpose::HolePunch => 1,
+        TcpListenPurpose::FakeTcpHolePunch => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WASI host does not support FakeTCP hole punching",
+            ));
+        }
         TcpListenPurpose::ManualConnect => 2,
         TcpListenPurpose::ProxyNat => 3,
         TcpListenPurpose::Socks5 => 4,
@@ -209,6 +221,23 @@ mod tests {
     use crate::socket::{NetNamespace, tcp::TcpBindOptions};
 
     use super::*;
+
+    #[test]
+    fn rejects_unsupported_faketcp_hole_punch_purposes() {
+        let addr = "192.0.2.2:11013".parse().unwrap();
+        let connect = TcpConnectOptions::direct_connect(addr)
+            .with_purpose(TcpSocketPurpose::FakeTcpHolePunch);
+        let mut listen = TcpListenOptions::direct_connect(addr);
+        listen.purpose = TcpListenPurpose::FakeTcpHolePunch;
+        assert_eq!(
+            encode_tcp_connect_options(&connect).unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+        );
+        assert_eq!(
+            encode_tcp_listen_options(&listen).unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+        );
+    }
 
     #[test]
     fn encodes_tcp_connect_options_with_stable_offsets() {

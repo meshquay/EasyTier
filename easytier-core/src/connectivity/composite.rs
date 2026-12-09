@@ -181,8 +181,20 @@ where
 {
     type Socket = S::Socket;
 
+    fn supports_faketcp_hole_punch(&self) -> bool {
+        self.sockets.supports_faketcp_hole_punch()
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.sockets.connect_tcp(options).await
+    }
+
+    async fn spray_tcp_syn(
+        &self,
+        local: SocketAddr,
+        targets: Vec<SocketAddr>,
+    ) -> anyhow::Result<usize> {
+        self.sockets.spray_tcp_syn(local, targets).await
     }
 }
 
@@ -327,6 +339,30 @@ mod tests {
 
     use super::*;
     use crate::socket::{IpVersion, NetNamespace};
+
+    struct FakeTcpCapability(bool);
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for FakeTcpCapability {
+        type Socket = crate::host::testkit::TestTcpSocket;
+
+        fn supports_faketcp_hole_punch(&self) -> bool {
+            self.0
+        }
+
+        async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            anyhow::bail!("unused capability test connection")
+        }
+    }
+
+    #[test]
+    fn connector_adapter_forwards_faketcp_capability() {
+        for supported in [false, true] {
+            let adapter =
+                ConnectorHostAdapter::new(Arc::new(FakeTcpCapability(supported)), Arc::new(()));
+            assert_eq!(adapter.supports_faketcp_hole_punch(), supported);
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_cache_misses_share_one_collection() {

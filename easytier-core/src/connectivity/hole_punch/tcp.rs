@@ -15,17 +15,17 @@ use dashmap::DashMap;
 use quanta::Instant;
 use rand::Rng as _;
 use tokio::task::JoinSet;
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     config::{P2pPolicyFlags, PeerId},
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
-        stun::StunInfoProvider,
+        stun::{StunInfoProvider, TcpMappingHold},
         transport::ConnectedTransport,
     },
     foundation::task::{
@@ -42,8 +42,9 @@ use crate::{
     socket::{
         IpVersion, SocketContext,
         tcp::{
-            TcpBindOptions, TcpConnectOptions, TcpListenOptions, VirtualTcpListener,
-            VirtualTcpListenerFactory, VirtualTcpSocketFactory,
+            TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose,
+            TcpSocketPurpose, VirtualTcpListener, VirtualTcpListenerFactory, VirtualTcpSocket,
+            VirtualTcpSocketFactory,
         },
     },
 };
@@ -77,6 +78,10 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     fn p2p_policy_flags(&self) -> P2pPolicyFlags;
 
     fn tcp_hole_punching_disabled(&self) -> bool;
+
+    fn faketcp_hole_punching_enabled(&self) -> bool {
+        false
+    }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
 
@@ -205,6 +210,134 @@ pub(super) type TcpHolePunchTransportSinkFor<H> = dyn TcpHolePunchTransportSink<
         AcceptedSocket = AcceptedTcpSocket<H>,
     >;
 
+const FAKETCP_HOLE_PUNCH_VERSION: u32 = 1;
+const FAKETCP_ROUND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a round's dial loop keeps starting dials.
+const DIAL_WINDOW: Duration = Duration::from_secs(10);
+/// The initiator's dial loop, before it falls back to listening. The responder starts dialing
+/// when it answers the exchange, and a SYN that reaches it before its own has left is refused.
+/// The refusal closes the initiator's NAT toward the responder again, so the responder's dials
+/// no longer get through and a listener hears nothing: only another dial reopens the NAT, and
+/// that one meets the responder dialing. A refused dial fails within a round trip, so the dials
+/// are capped as well as the time.
+const INITIATOR_DIAL_WINDOW: Duration = Duration::from_secs(5);
+const INITIATOR_DIALS: u32 = 16;
+
+// Spray round, used when the responder is behind a symmetric NAT. Its NAT gives every new flow a
+// fresh random external port, so no single address can be exchanged in advance. The initiator
+// sprays SYNs from its mapped port toward SPRAY_PORTS random ports of the responder's address,
+// which opens that many entries in its own port-restricted NAT, and the responder dials from up to
+// SWEEP_ATTEMPTS fresh local ports. A dial whose external port lands on a sprayed one passes:
+// P = 1 - (1 - 256/64512)^1000 ≈ 98% per round.
+// NATs that drop unsolicited SYNs leave every missed dial to time out, so SWEEP_PARALLEL dials
+// per SWEEP_DIAL_TIMEOUT must reach SWEEP_ATTEMPTS within SWEEP_WINDOW. A dial that lands answers
+// within one round trip.
+const SPRAY_PORTS: usize = 256;
+const SPRAY_FIRST_PORT: u16 = 1024;
+const SWEEP_ATTEMPTS: u32 = 1000;
+const SWEEP_PARALLEL: usize = 128;
+/// Lets the initiator spray and bind its listener before the first dial arrives.
+const SWEEP_START_DELAY: Duration = Duration::from_secs(2);
+const SWEEP_WINDOW: Duration = Duration::from_secs(10);
+const SWEEP_DIAL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Spacing of failed spray rounds, so the NATs in front of the initiator hold at most a couple of
+/// rounds of sprayed entries.
+const SPRAY_ROUND_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum spacing of the NAT re-detections that failed rounds request.
+const STUN_REDETECT_INTERVAL: Duration = Duration::from_secs(30);
+/// Wait after a peer's first failed round in a row; each further failure doubles it up to
+/// PUNCH_BACKOFF_MAX. A peer that keeps failing still gets a round every PUNCH_BACKOFF_MAX, and a
+/// success or a direct connection starts it over.
+const PUNCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
+const PUNCH_BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+fn spray_targets(ip: IpAddr, count: usize) -> Vec<SocketAddr> {
+    let span = usize::from(u16::MAX - SPRAY_FIRST_PORT) + 1;
+    rand::seq::index::sample(&mut rand::thread_rng(), span, count.min(span))
+        .into_iter()
+        .map(|offset| SocketAddr::new(ip, SPRAY_FIRST_PORT + offset as u16))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PunchMode {
+    Tcp,
+    FakeTcp,
+}
+
+impl PunchMode {
+    fn negotiate(enabled: bool, host_supported: bool, offered_version: Option<u32>) -> Self {
+        if enabled && host_supported && offered_version == Some(FAKETCP_HOLE_PUNCH_VERSION) {
+            Self::FakeTcp
+        } else {
+            Self::Tcp
+        }
+    }
+
+    fn from_response(offered_version: u32, response_version: Option<u32>) -> anyhow::Result<Self> {
+        match response_version.unwrap_or_default() {
+            0 => Ok(Self::Tcp),
+            FAKETCP_HOLE_PUNCH_VERSION if offered_version == FAKETCP_HOLE_PUNCH_VERSION => {
+                Ok(Self::FakeTcp)
+            }
+            version => anyhow::bail!("unexpected FakeTCP hole-punch response version {version}"),
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            Self::Tcp => 0,
+            Self::FakeTcp => FAKETCP_HOLE_PUNCH_VERSION,
+        }
+    }
+
+    fn url(self, addr: SocketAddr) -> url::Url {
+        let scheme = match self {
+            Self::Tcp => "tcp",
+            Self::FakeTcp => "faketcp",
+        };
+        format!("{scheme}://{addr}")
+            .parse()
+            .expect("socket address URL")
+    }
+
+    fn connect_purpose(self) -> TcpSocketPurpose {
+        match self {
+            Self::Tcp => TcpSocketPurpose::HolePunch,
+            Self::FakeTcp => TcpSocketPurpose::FakeTcpHolePunch,
+        }
+    }
+
+    fn listen_purpose(self) -> TcpListenPurpose {
+        match self {
+            Self::Tcp => TcpListenPurpose::HolePunch,
+            Self::FakeTcp => TcpListenPurpose::FakeTcpHolePunch,
+        }
+    }
+}
+
+fn validate_mapped_addr(addr: SocketAddr, is_v6: bool) -> anyhow::Result<SocketAddr> {
+    anyhow::ensure!(
+        addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
+        "invalid TCP hole-punch mapped address {addr}"
+    );
+    anyhow::ensure!(
+        addr.is_ipv6() == is_v6,
+        "TCP hole-punch address family mismatch"
+    );
+    Ok(addr)
+}
+
+fn decode_mapped_addr(addr: crate::proto::common::SocketAddr) -> anyhow::Result<SocketAddr> {
+    // The generic proto conversion truncates ports and defaults missing IPs.
+    anyhow::ensure!(
+        addr.port > 0 && addr.port <= u16::MAX as u32 && addr.ip.is_some(),
+        "malformed TCP hole-punch socket address"
+    );
+    let addr: SocketAddr = addr.into();
+    validate_mapped_addr(addr, addr.is_ipv6())
+}
+
 fn bind_addr_for_port(port: u16, is_v6: bool) -> SocketAddr {
     if is_v6 {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
@@ -257,9 +390,48 @@ where
     H: VirtualTcpSocketFactory,
     AcceptedSocket: 'static,
 {
+    try_connect_with_mode(
+        host,
+        transport_sink,
+        remote_mapped_addr,
+        local_port,
+        context,
+        admission,
+        max_attempts,
+        DIAL_WINDOW,
+        PunchMode::Tcp,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_connect_with_mode<H, AcceptedSocket>(
+    host: Arc<H>,
+    transport_sink: Arc<
+        dyn TcpHolePunchTransportSink<ConnectedSocket = H::Socket, AcceptedSocket = AcceptedSocket>,
+    >,
+    remote_mapped_addr: SocketAddr,
+    local_port: u16,
+    context: SocketContext,
+    admission: TcpHolePunchAdmission,
+    max_attempts: u32,
+    window: Duration,
+    mode: PunchMode,
+) -> anyhow::Result<()>
+where
+    H: VirtualTcpSocketFactory,
+    AcceptedSocket: 'static,
+{
+    anyhow::ensure!(local_port != 0, "TCP hole-punch local port is required");
+    validate_mapped_addr(remote_mapped_addr, remote_mapped_addr.is_ipv6())?;
+    anyhow::ensure!(
+        mode != PunchMode::FakeTcp || host.supports_faketcp_hole_punch(),
+        "host does not support FakeTCP hole punching"
+    );
     tracing::info!(
         ?remote_mapped_addr,
         local_port,
+        ?mode,
         "tcp hole punch server start connect loop"
     );
 
@@ -269,22 +441,64 @@ where
     } else {
         IpVersion::V4
     });
-    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}").parse().unwrap();
+    let requested_url = mode.url(remote_mapped_addr);
 
     let start = crate::foundation::time::Instant::now();
     let mut attempts = 0_u32;
-    while start.elapsed() < Duration::from_secs(10) && attempts < max_attempts {
+    let mut last_error = None;
+    while start.elapsed() < window && attempts < max_attempts {
         attempts = attempts.wrapping_add(1);
-        let bind = TcpBindOptions::default()
-            .with_context(context.clone())
-            .with_local_addr(Some(bind_addr))
-            .with_only_v6(true);
-        let options =
-            TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
-        if let Ok(Ok(socket)) =
+        let bind = shared_port_bind(
+            TcpBindOptions::default().with_context(context.clone()),
+            bind_addr,
+        );
+        let options = TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr))
+            .with_bind(bind)
+            .with_purpose(mode.connect_purpose());
+        let connected =
             crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
-                .await
-        {
+                .await;
+        let socket = match connected {
+            Ok(Ok(socket)) => Some(socket),
+            Ok(Err(error)) if is_addr_in_use(&error) => {
+                // Once the host reports the round's tuple in use, every further dial from the
+                // round's port fails the same way until the round ends (Windows error 10048).
+                tracing::warn!(
+                    ?mode,
+                    ?remote_mapped_addr,
+                    local_port,
+                    attempts,
+                    "TCP hole-punch tuple is in use; ending the connect loop"
+                );
+                return Err(error);
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    ?mode,
+                    ?remote_mapped_addr,
+                    ?error,
+                    "TCP hole-punch host connect failed"
+                );
+                last_error = Some(error);
+                None
+            }
+            Err(error) => {
+                tracing::debug!(
+                    ?mode,
+                    ?remote_mapped_addr,
+                    ?error,
+                    "TCP hole-punch host connect timed out"
+                );
+                last_error = Some(error.into());
+                None
+            }
+        };
+        if let Some(socket) = socket {
+            anyhow::ensure!(
+                socket.local_addr()?.port() == local_port
+                    && socket.local_addr()?.is_ipv6() == bind_addr.is_ipv6(),
+                "TCP hole-punch host changed the mapped local bind"
+            );
             let admission_result = transport_sink
                 .add_connected_transport(socket, requested_url.clone(), admission)
                 .await;
@@ -326,12 +540,114 @@ where
         ?remote_mapped_addr,
         local_port,
         attempts,
+        error = ?last_error,
         "tcp hole punch server connect loop timeout"
     );
 
-    Err(anyhow::anyhow!(
-        "tcp hole punch server connect loop timeout"
-    ))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("tcp hole punch server connect loop timeout")))
+}
+
+fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+/// Responder side of a spray round: dials the initiator's mapped address from fresh local ports
+/// until one dial passes the initiator's NAT, then admits that connection.
+async fn sweep_connect<H, AcceptedSocket>(
+    host: Arc<H>,
+    transport_sink: Arc<
+        dyn TcpHolePunchTransportSink<ConnectedSocket = H::Socket, AcceptedSocket = AcceptedSocket>,
+    >,
+    remote_mapped_addr: SocketAddr,
+    context: SocketContext,
+) -> anyhow::Result<()>
+where
+    H: TcpHolePunchHost,
+    AcceptedSocket: 'static,
+{
+    validate_mapped_addr(remote_mapped_addr, remote_mapped_addr.is_ipv6())?;
+    anyhow::ensure!(
+        host.supports_faketcp_hole_punch(),
+        "host does not support FakeTCP hole punching"
+    );
+    let is_v6 = remote_mapped_addr.is_ipv6();
+    let context = context.with_ip_version(if is_v6 { IpVersion::V6 } else { IpVersion::V4 });
+    crate::foundation::time::sleep(SWEEP_START_DELAY).await;
+    tracing::info!(?remote_mapped_addr, "FakeTCP sweep start");
+
+    let start = crate::foundation::time::Instant::now();
+    let mut dials = JoinSet::new();
+    let mut attempts = 0_u32;
+    let mut last_error = None;
+    loop {
+        while dials.len() < SWEEP_PARALLEL
+            && attempts < SWEEP_ATTEMPTS
+            && start.elapsed() < SWEEP_WINDOW
+        {
+            attempts += 1;
+            let host = host.clone();
+            let context = context.clone();
+            dials.spawn(async move {
+                let local_port = select_local_port(host.as_ref(), context.clone(), is_v6).await?;
+                let bind_addr = bind_addr_for_port(local_port, is_v6);
+                let options = TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr))
+                    .with_bind(
+                        TcpBindOptions::default()
+                            .with_context(context)
+                            .with_local_addr(Some(bind_addr))
+                            .with_only_v6(true),
+                    )
+                    .with_purpose(TcpSocketPurpose::FakeTcpHolePunch);
+                let socket =
+                    crate::foundation::time::timeout(SWEEP_DIAL_TIMEOUT, host.connect_tcp(options))
+                        .await??;
+                anyhow::ensure!(
+                    socket.local_addr()?.port() == local_port,
+                    "TCP hole-punch host changed the mapped local bind"
+                );
+                anyhow::Ok(socket)
+            });
+        }
+        let Some(joined) = dials.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok(Ok(socket)) => {
+                dials.abort_all();
+                transport_sink
+                    .add_connected_transport(
+                        socket,
+                        PunchMode::FakeTcp.url(remote_mapped_addr),
+                        TcpHolePunchAdmission::Client,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        TcpHolePunchTransportError::Upgrade(error)
+                        | TcpHolePunchTransportError::Admission(error) => error,
+                    })?;
+                tracing::info!(
+                    ?remote_mapped_addr,
+                    attempts,
+                    "FakeTCP sweep connected and added tunnel"
+                );
+                return Ok(());
+            }
+            Ok(Err(error)) => last_error = Some(error),
+            Err(error) => last_error = Some(error.into()),
+        }
+    }
+
+    tracing::warn!(
+        ?remote_mapped_addr,
+        attempts,
+        ?last_error,
+        "FakeTCP sweep found no open port"
+    );
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("FakeTCP sweep found no open port")))
 }
 
 pub async fn accept_connections<L, ConnectedSocket>(
@@ -345,17 +661,39 @@ where
     L: VirtualTcpListener,
     ConnectedSocket: 'static,
 {
+    accept_with_mode(listener, transport_sink, dst_peer_id, PunchMode::Tcp).await
+}
+
+async fn accept_with_mode<L, ConnectedSocket>(
+    listener: Arc<L>,
+    transport_sink: Arc<
+        dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
+    >,
+    dst_peer_id: PeerId,
+    mode: PunchMode,
+) -> anyhow::Result<()>
+where
+    L: VirtualTcpListener,
+    ConnectedSocket: 'static,
+{
     loop {
         match listener.accept().await {
             Ok((socket, _)) => {
-                let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
-                    .parse()
-                    .unwrap();
+                let local_addr = listener.local_addr()?;
+                anyhow::ensure!(
+                    socket.local_addr()?.port() == local_addr.port()
+                        && socket.local_addr()?.is_ipv6() == local_addr.is_ipv6(),
+                    "TCP hole-punch accepted socket changed the mapped local bind"
+                );
+                let local_url = mode.url(local_addr);
                 if let Err(error) = transport_sink
                     .add_accepted_transport(socket, local_url)
                     .await
                 {
-                    tracing::error!(?error, "tcp hole punch transport admission error");
+                    tracing::error!(?error, ?mode, "tcp hole punch transport admission error");
+                    if mode == PunchMode::FakeTcp {
+                        return Err(error.into());
+                    }
                     continue;
                 }
 
@@ -363,9 +701,11 @@ where
                     dst_peer_id,
                     "tcp hole punch initiator accepted and added server tunnel"
                 );
+                return Ok(());
             }
             Err(error) => {
-                tracing::error!(?error, "tcp hole punch accept error");
+                tracing::error!(?error, ?mode, "tcp hole punch accept error");
+                return Err(error.into());
             }
         }
     }
@@ -375,13 +715,32 @@ const BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn fallback_listener_options(
     socket_context: SocketContext,
-    bind_addr: std::net::SocketAddr,
+    bind_addr: SocketAddr,
+    mode: PunchMode,
 ) -> TcpListenOptions {
-    let bind = TcpBindOptions::default()
-        .with_context(socket_context.with_ip_version(IpVersion::V4))
-        .with_local_addr(Some(bind_addr))
-        .with_only_v6(true);
-    TcpListenOptions::hole_punch(bind_addr).with_bind(bind)
+    let bind = shared_port_bind(
+        TcpBindOptions::default().with_context(socket_context.with_ip_version(
+            if bind_addr.is_ipv6() {
+                IpVersion::V6
+            } else {
+                IpVersion::V4
+            },
+        )),
+        bind_addr,
+    );
+    TcpListenOptions {
+        bind,
+        purpose: mode.listen_purpose(),
+    }
+}
+
+/// A bind on a round's punch port. The STUN connection that holds the port's
+/// mapping stays open through the round, so the port is shared with it.
+fn shared_port_bind(bind: TcpBindOptions, bind_addr: SocketAddr) -> TcpBindOptions {
+    bind.with_local_addr(Some(bind_addr))
+        .with_reuse_addr(true)
+        .with_reuse_port(true)
+        .with_only_v6(true)
 }
 
 struct TcpHolePunchBlacklist {
@@ -416,6 +775,47 @@ impl TcpHolePunchBlacklist {
     }
 }
 
+/// Failed rounds in a row per peer, counted in both roles, and when the next round with the peer
+/// may start. The responder declines rounds that come early, so an initiator that does not back
+/// off (older releases retry every 8 s) runs no more rounds than this node's own schedule allows.
+#[derive(Default)]
+struct PunchBackoff {
+    entries: DashMap<PeerId, (u32, crate::foundation::time::Instant)>,
+}
+
+impl PunchBackoff {
+    fn delay(failures: u32) -> Duration {
+        PUNCH_BACKOFF_BASE
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(PUNCH_BACKOFF_MAX)
+    }
+
+    /// Records a failed round. Spray rounds pass SPRAY_ROUND_INTERVAL as `floor`.
+    fn failed(&self, peer_id: PeerId, floor: Duration, role: &'static str) {
+        let now = crate::foundation::time::Instant::now();
+        let mut entry = self.entries.entry(peer_id).or_insert((0, now));
+        let failures = entry.0.saturating_add(1);
+        let wait = Self::delay(failures).max(floor);
+        *entry = (failures, now + wait);
+        drop(entry);
+        tracing::info!(peer_id, role, failures, ?wait, "TCP hole-punch backing off");
+    }
+
+    fn reset(&self, peer_id: PeerId) {
+        self.entries.remove(&peer_id);
+    }
+
+    /// Time until the next round with the peer may start, less `slack`.
+    fn remaining(&self, peer_id: PeerId, slack: Duration) -> Duration {
+        self.entries.get(&peer_id).map_or(Duration::ZERO, |entry| {
+            entry
+                .1
+                .saturating_duration_since(crate::foundation::time::Instant::now())
+                .saturating_sub(slack)
+        })
+    }
+}
+
 fn handle_rpc_result<T>(
     result: Result<T, rpc_types::error::Error>,
     dst_peer_id: PeerId,
@@ -432,11 +832,38 @@ fn handle_rpc_result<T>(
     }
 }
 
-fn is_symmetric_tcp_nat(nat_type: NatType) -> bool {
+pub(crate) fn is_symmetric_tcp_nat(nat_type: NatType) -> bool {
     matches!(
         nat_type,
         NatType::Symmetric | NatType::SymmetricEasyInc | NatType::SymmetricEasyDec
     )
+}
+
+type RoundToken = [u8; 16];
+
+fn decode_round_token(token: Vec<u8>) -> anyhow::Result<RoundToken> {
+    token
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid FakeTCP round token length"))
+}
+
+#[derive(Clone)]
+struct ActiveRound {
+    cancel: CancellationToken,
+    completed: CancellationToken,
+}
+
+struct RoundCompletion {
+    token: RoundToken,
+    rounds: Arc<DashMap<RoundToken, ActiveRound>>,
+    completed: CancellationToken,
+}
+
+impl Drop for RoundCompletion {
+    fn drop(&mut self) {
+        self.rounds.remove(&self.token);
+        self.completed.cancel();
+    }
 }
 
 struct TcpHolePunchServer<H>
@@ -450,6 +877,9 @@ where
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
+    faketcp_enabled: bool,
+    active_rounds: Arc<DashMap<RoundToken, ActiveRound>>,
+    backoff: Arc<PunchBackoff>,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -461,6 +891,7 @@ where
         stun: Arc<dyn StunInfoProvider>,
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+        faketcp_enabled: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -470,6 +901,9 @@ where
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
+            faketcp_enabled,
+            active_rounds: Arc::new(DashMap::new()),
+            backoff: Arc::default(),
         })
     }
 
@@ -516,9 +950,31 @@ where
     #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
     async fn exchange_mapped_addr(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        if controller.from_peer_id.is_some_and(super::is_udp_only_peer) {
+            // The initiator takes this answer as "no TCP punching here",
+            // blacklists this node and stops punching it.
+            tracing::info!(from_peer_id = ?controller.from_peer_id, "tcp hole punch rpc declined (UDP-only peer)");
+            return Err(rpc_types::error::Error::InvalidServiceKey(
+                "TcpHolePunchRpc".to_owned(),
+                "UDP-only peer".to_owned(),
+            ));
+        }
+        if let Some(peer_id) = controller.from_peer_id {
+            // One round of slack: the initiator's round may end up to a round after this node's,
+            // and an initiator on the same schedule must not be declined.
+            let wait = self.backoff.remaining(peer_id, FAKETCP_ROUND_TIMEOUT);
+            if !wait.is_zero() {
+                tracing::debug!(
+                    peer_id,
+                    ?wait,
+                    "tcp hole punch rpc declined (peer in failure backoff)"
+                );
+                return Err(anyhow::anyhow!("tcp hole punch backing off for {wait:?}").into());
+            }
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -530,15 +986,29 @@ where
         let remote_mapped_addr = input
             .connector_mapped_addr
             .ok_or_else(|| anyhow::anyhow!("connector_mapped_addr is required"))?;
-        let remote_mapped_addr: std::net::SocketAddr = remote_mapped_addr.into();
-        let remote_ip = remote_mapped_addr.ip();
-        if remote_ip.is_unspecified() || remote_ip.is_multicast() {
-            tracing::warn!(
-                ?remote_mapped_addr,
-                "tcp hole punch rpc invalid connector addr"
-            );
-            return Err(anyhow::anyhow!("connector_mapped_addr is malformed").into());
+        let remote_mapped_addr = decode_mapped_addr(remote_mapped_addr)?;
+        if let Some(token) = input.previous_round_token {
+            if input.faketcp_version.unwrap_or_default() != 0 {
+                return Err(anyhow::anyhow!(
+                    "a previous round token is only valid for TCP fallback"
+                )
+                .into());
+            }
+            let token = decode_round_token(token)?;
+            let previous = self.active_rounds.get(&token).map(|round| round.clone());
+            if let Some(previous) = previous {
+                // Drop the old connect/upgrade future and all its resources
+                // before preparing or returning any replacement TCP mapping.
+                previous.cancel.cancel();
+                previous.completed.cancelled().await;
+            }
         }
+        let mode = PunchMode::negotiate(
+            self.faketcp_enabled,
+            self.host.supports_faketcp_hole_punch(),
+            input.faketcp_version,
+        );
+        let sweep = mode == PunchMode::FakeTcp && input.sweep == Some(true);
 
         let local_port = select_local_port(
             self.host.as_ref(),
@@ -546,13 +1016,16 @@ where
             remote_mapped_addr.is_ipv6(),
         )
         .await?;
-        let local_mapped_addr = self
+        let (local_mapped_addr, mapping_hold) = self
             .stun
-            .get_tcp_port_mapping(local_port)
+            .hold_tcp_port_mapping(local_port)
             .await
             .context("failed to get tcp port mapping")?;
+        validate_mapped_addr(local_mapped_addr, remote_mapped_addr.is_ipv6())?;
 
         tracing::info!(
+            ?mode,
+            sweep,
             ?remote_mapped_addr,
             local_port,
             ?local_mapped_addr,
@@ -566,21 +1039,81 @@ where
         if self.stopping.load(Ordering::Acquire) {
             return Err(rpc_types::error::Error::Shutdown);
         }
-        tasks.spawn(async move {
-            let _ = try_connect_to_remote(
-                host,
-                transport_sink,
-                remote_mapped_addr,
-                local_port,
-                socket_context,
-                TcpHolePunchAdmission::Client,
-                5,
+        let cancel = CancellationToken::new();
+        let (round_token, completion) = if mode == PunchMode::FakeTcp {
+            let token: RoundToken = loop {
+                let token = rand::random();
+                if !self.active_rounds.contains_key(&token) {
+                    break token;
+                }
+            };
+            let completed = CancellationToken::new();
+            self.active_rounds.insert(
+                token,
+                ActiveRound {
+                    cancel: cancel.clone(),
+                    completed: completed.clone(),
+                },
+            );
+            (
+                Some(token.to_vec()),
+                Some(RoundCompletion {
+                    token,
+                    rounds: self.active_rounds.clone(),
+                    completed,
+                }),
             )
-            .await;
+        } else {
+            (None, None)
+        };
+        let backoff = self.backoff.clone();
+        let from_peer_id = controller.from_peer_id;
+        tasks.spawn(async move {
+            let _completion = completion;
+            let _mapping_hold = mapping_hold;
+            let failed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tracing::debug!(?remote_mapped_addr, "FakeTCP hole-punch round cancelled");
+                    None
+                }
+                _ = crate::foundation::time::sleep(FAKETCP_ROUND_TIMEOUT), if mode == PunchMode::FakeTcp => {
+                    tracing::warn!(?remote_mapped_addr, "FakeTCP hole-punch round deadline expired");
+                    Some(true)
+                }
+                result = async {
+                    if sweep {
+                        sweep_connect(host, transport_sink, remote_mapped_addr, socket_context).await
+                    } else {
+                        try_connect_with_mode(
+                            host, transport_sink, remote_mapped_addr, local_port,
+                            socket_context, TcpHolePunchAdmission::Client,
+                            if mode == PunchMode::FakeTcp { u32::MAX } else { 5 },
+                            DIAL_WINDOW, mode,
+                        ).await
+                    }
+                } => {
+                    if let Err(error) = &result {
+                        tracing::warn!(?mode, ?remote_mapped_addr, ?error,
+                            "TCP hole-punch responder round failed; initiator must re-coordinate");
+                    }
+                    Some(result.is_err())
+                }
+            };
+            match (from_peer_id, failed) {
+                (Some(peer_id), Some(true)) => {
+                    let floor = if sweep { SPRAY_ROUND_INTERVAL } else { Duration::ZERO };
+                    backoff.failed(peer_id, floor, "responder");
+                }
+                (Some(peer_id), Some(false)) => backoff.reset(peer_id),
+                _ => {}
+            }
         });
 
         Ok(TcpHolePunchResponse {
             listener_mapped_addr: Some(local_mapped_addr.into()),
+            faketcp_version: Some(mode.version()),
+            round_token,
         })
     }
 }
@@ -596,6 +1129,18 @@ where
     peer_source: Arc<P>,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     blacklist: TcpHolePunchBlacklist,
+    last_stun_redetect: std::sync::Mutex<Option<Instant>>,
+    /// Shared with the responder.
+    backoff: Arc<PunchBackoff>,
+}
+
+/// What an initiator round came to, before it counts toward the peer's backoff.
+enum RoundOutcome {
+    /// This node's NAT rules out initiating.
+    Skipped,
+    Connected,
+    /// The peer's next round waits at least `floor`.
+    Failed { err: anyhow::Error, floor: Duration },
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -604,10 +1149,22 @@ where
     P: TcpHolePunchPeerSource,
 {
     async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
-        let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000]);
-
+        crate::foundation::time::sleep(Duration::from_secs(1)).await;
         loop {
-            backoff.sleep_for_next_backoff().await;
+            let wait = self.backoff.remaining(dst_peer_id, Duration::ZERO);
+            if !wait.is_zero() {
+                // Responder rounds that fail meanwhile push the next round out further.
+                crate::foundation::time::sleep(wait).await;
+                continue;
+            }
+            if super::is_udp_only_peer(dst_peer_id) {
+                break;
+            }
+            if let Some(extra) = super::begin_extra_punch(dst_peer_id) {
+                // Requested extra rounds run once, whatever they give.
+                self.punch_extra_rounds(dst_peer_id, extra.rounds).await;
+                break;
+            }
             if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
                 break;
             }
@@ -626,31 +1183,188 @@ where
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
+        match self.initiator_round(dst_peer_id).await {
+            RoundOutcome::Skipped => Ok(()),
+            RoundOutcome::Connected => {
+                self.backoff.reset(dst_peer_id);
+                Ok(())
+            }
+            RoundOutcome::Failed { err, floor } => {
+                self.backoff.failed(dst_peer_id, floor, "initiator");
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs the rounds of an extra-punch request at once. Each round coordinates mapped ports of
+    /// its own, so each connection may land on another route. The rounds count once toward the
+    /// peer's backoff: one connection clears it, none adds a single failure.
+    async fn punch_extra_rounds(&self, dst_peer_id: PeerId, rounds: u32) {
+        // A spray round already opens many ports on both NATs, so it runs alone.
+        let rounds = if self.offered_round(dst_peer_id).await.1 {
+            1
+        } else {
+            rounds
+        };
+        let outcomes =
+            futures::future::join_all((0..rounds).map(|_| self.initiator_round(dst_peer_id))).await;
+        let connected = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, RoundOutcome::Connected))
+            .count();
+        tracing::info!(
+            dst_peer_id,
+            rounds,
+            connected,
+            "extra TCP hole-punch rounds ended"
+        );
+        if connected > 0 {
+            self.backoff.reset(dst_peer_id);
+            return;
+        }
+        let floor = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                RoundOutcome::Failed { floor, .. } => Some(*floor),
+                _ => None,
+            })
+            .max();
+        if let Some(floor) = floor {
+            self.backoff.failed(dst_peer_id, floor, "initiator");
+        }
+    }
+
+    /// The mode this node offers the peer for a round, and whether the round sprays.
+    async fn offered_round(&self, dst_peer_id: PeerId) -> (PunchMode, bool) {
+        let offered_mode = PunchMode::negotiate(
+            self.peer_source.faketcp_hole_punching_enabled(),
+            self.host.supports_faketcp_hole_punch(),
+            Some(FAKETCP_HOLE_PUNCH_VERSION),
+        );
+        let peer_symmetric = self
+            .peer_source
+            .candidates()
+            .await
+            .into_iter()
+            .find(|candidate| candidate.peer_id == dst_peer_id)
+            .is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
+        (
+            offered_mode,
+            offered_mode == PunchMode::FakeTcp && peer_symmetric,
+        )
+    }
+
+    /// One initiator round, not yet counted toward the peer's backoff.
+    async fn initiator_round(&self, dst_peer_id: PeerId) -> RoundOutcome {
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
         if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
             tracing::debug!("tcp hole punch initiator skipped (symmetric)");
-            return Ok(());
+            return RoundOutcome::Skipped;
         }
 
-        let local_port =
-            select_local_port(self.host.as_ref(), self.socket_context.clone(), false).await?;
-        let local_mapped_addr = self
+        let (offered_mode, offered_sweep) = self.offered_round(dst_peer_id).await;
+        let (local_port, remote_addr, mode, _, mapping_hold) = match self
+            .coordinate_round(dst_peer_id, offered_mode, offered_sweep, None)
+            .await
+        {
+            Ok(round) => round,
+            Err(err) => {
+                return RoundOutcome::Failed {
+                    err,
+                    floor: Duration::ZERO,
+                };
+            }
+        };
+        let sweep = offered_sweep && mode == PunchMode::FakeTcp;
+        let round = async {
+            if sweep {
+                self.run_spray_round(dst_peer_id, local_port, remote_addr)
+                    .await
+            } else {
+                self.run_round(dst_peer_id, local_port, remote_addr, mode)
+                    .await
+            }
+        };
+        let result = if mode == PunchMode::FakeTcp {
+            crate::foundation::time::timeout(FAKETCP_ROUND_TIMEOUT, round)
+                .await
+                .context("FakeTCP hole-punch round deadline expired")
+                .and_then(|result| result)
+        } else {
+            round.await
+        };
+        drop(mapping_hold);
+        match result {
+            Ok(()) => RoundOutcome::Connected,
+            Err(err) => {
+                // The next round, after the peer's backoff, coordinates a fresh FakeTCP round; a
+                // failed FakeTCP round never degrades the path to ordinary TCP.
+                tracing::warn!(
+                    dst_peer_id,
+                    ?mode,
+                    sweep,
+                    ?err,
+                    "TCP hole-punch round failed"
+                );
+                self.request_stun_redetect();
+                let floor = if sweep {
+                    SPRAY_ROUND_INTERVAL
+                } else {
+                    Duration::ZERO
+                };
+                RoundOutcome::Failed { err, floor }
+            }
+        }
+    }
+
+    /// The NAT classification picks the round mode, and the collector re-detects it only every
+    /// 10 minutes. After the host moves to another network a stale classification makes every
+    /// round use the wrong mode (a symmetric NAT taken for a cone NAT never gets a spray round),
+    /// so a failed round asks for a fresh detection.
+    fn request_stun_redetect(&self) {
+        let mut last = self.last_stun_redetect.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < STUN_REDETECT_INTERVAL) {
+            return;
+        }
+        *last = Some(Instant::now());
+        tracing::info!("requesting NAT re-detection after a failed TCP hole-punch round");
+        self.stun.update_stun_info();
+    }
+
+    async fn coordinate_round(
+        &self,
+        dst_peer_id: PeerId,
+        offered_mode: PunchMode,
+        sweep: bool,
+        previous_round: Option<(u16, Vec<u8>)>,
+    ) -> anyhow::Result<(u16, SocketAddr, PunchMode, Option<Vec<u8>>, TcpMappingHold)> {
+        let excluded_port = previous_round.as_ref().map(|(port, _)| *port);
+        let mut local_port = 0;
+        for _ in 0..8 {
+            let candidate =
+                select_local_port(self.host.as_ref(), self.socket_context.clone(), false).await?;
+            if candidate != 0 && Some(candidate) != excluded_port {
+                local_port = candidate;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            local_port != 0,
+            "failed to allocate a fresh TCP hole-punch port"
+        );
+        let (local_mapped_addr, mapping_hold) = self
             .stun
-            .get_tcp_port_mapping(local_port)
+            .hold_tcp_port_mapping(local_port)
             .await
             .context("failed to get tcp port mapping")?;
-
-        tracing::info!(
-            dst_peer_id,
-            local_port,
-            ?local_mapped_addr,
-            "tcp hole punch initiator got mapped addr, start rpc exchange"
-        );
-
-        let rpc_stub = self.peer_source.rpc_stub(dst_peer_id);
-        let response = rpc_stub
+        // Initiation currently maps an IPv4 local bind. Do not silently rebind
+        // it to another family based on untrusted RPC/STUN input.
+        validate_mapped_addr(local_mapped_addr, false)?;
+        let response = self
+            .peer_source
+            .rpc_stub(dst_peer_id)
             .exchange_mapped_addr(
                 BaseController {
                     timeout_ms: 6000,
@@ -658,74 +1372,144 @@ where
                 },
                 TcpHolePunchRequest {
                     connector_mapped_addr: Some(local_mapped_addr.into()),
+                    faketcp_version: Some(offered_mode.version()),
+                    previous_round_token: previous_round.map(|(_, token)| token),
+                    sweep: sweep.then_some(true),
                 },
             )
             .await;
         let response = handle_rpc_result(response, dst_peer_id, &self.blacklist)?;
-        let remote_mapped_addr = response
-            .listener_mapped_addr
-            .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
-        let remote_mapped_addr = remote_mapped_addr.into();
+        let mode = PunchMode::from_response(offered_mode.version(), response.faketcp_version)?;
+        if mode == PunchMode::FakeTcp {
+            // Experimental v1 peers must support cancellation before we create
+            // a data socket; missing/invalid handles cannot safely fall back.
+            decode_round_token(
+                response
+                    .round_token
+                    .clone()
+                    .context("missing FakeTCP round token")?,
+            )?;
+        }
+        let remote_addr = decode_mapped_addr(
+            response
+                .listener_mapped_addr
+                .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?,
+        )?;
+        validate_mapped_addr(remote_addr, local_mapped_addr.is_ipv6())?;
         tracing::info!(
             dst_peer_id,
-            ?remote_mapped_addr,
-            "tcp hole punch initiator rpc returned"
+            local_port,
+            ?local_mapped_addr,
+            ?remote_addr,
+            ?mode,
+            "TCP hole-punch round coordinated"
         );
+        Ok((
+            local_port,
+            remote_addr,
+            mode,
+            response.round_token,
+            mapping_hold,
+        ))
+    }
 
-        if try_connect_to_remote(
+    async fn run_round(
+        &self,
+        dst_peer_id: PeerId,
+        local_port: u16,
+        remote_mapped_addr: SocketAddr,
+        mode: PunchMode,
+    ) -> anyhow::Result<()> {
+        if try_connect_with_mode(
             self.host.clone(),
             self.transport_sink.clone(),
             remote_mapped_addr,
             local_port,
             self.socket_context.clone(),
             TcpHolePunchAdmission::Server,
-            1,
+            INITIATOR_DIALS,
+            INITIATOR_DIAL_WINDOW,
+            mode,
         )
         .await
         .is_ok()
         {
-            tracing::info!(
-                dst_peer_id,
-                local_port,
-                ?remote_mapped_addr,
-                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-            );
             return Ok(());
         }
 
-        tracing::debug!(
-            dst_peer_id,
-            local_port,
-            ?remote_mapped_addr,
-            "tcp hole punch initiator sent syn to remote mapped addr"
-        );
-
-        let bind_addr =
-            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
+        let bind_addr = bind_addr_for_port(local_port, remote_mapped_addr.is_ipv6());
         let listener = self
             .host
             .bind_tcp(fallback_listener_options(
                 self.socket_context.clone(),
                 bind_addr,
+                mode,
             ))
             .await?;
+        anyhow::ensure!(
+            listener.local_addr()? == bind_addr,
+            "TCP hole-punch listener changed the mapped local bind"
+        );
         tracing::info!(
             dst_peer_id,
-            local_port,
-            local_addr = ?listener.local_addr()?,
-            "tcp hole punch initiator listening"
+            ?bind_addr,
+            ?mode,
+            "TCP hole-punch initiator listening"
         );
-
         crate::foundation::time::timeout(
             Duration::from_secs(10),
-            accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
+            accept_with_mode(listener, self.transport_sink.clone(), dst_peer_id, mode),
         )
         .await??;
+        Ok(())
+    }
 
+    /// Initiator side of a spray round: opens its NAT toward many ports of the responder's
+    /// address, then listens on the mapped port for the responder's sweep.
+    async fn run_spray_round(
+        &self,
+        dst_peer_id: PeerId,
+        local_port: u16,
+        remote_mapped_addr: SocketAddr,
+    ) -> anyhow::Result<()> {
+        let bind_addr = bind_addr_for_port(local_port, remote_mapped_addr.is_ipv6());
+        let sent = self
+            .host
+            .spray_tcp_syn(
+                bind_addr,
+                spray_targets(remote_mapped_addr.ip(), SPRAY_PORTS),
+            )
+            .await
+            .context("FakeTCP spray failed")?;
+        let listener = self
+            .host
+            .bind_tcp(fallback_listener_options(
+                self.socket_context.clone(),
+                bind_addr,
+                PunchMode::FakeTcp,
+            ))
+            .await?;
+        anyhow::ensure!(
+            listener.local_addr()? == bind_addr,
+            "TCP hole-punch listener changed the mapped local bind"
+        );
         tracing::info!(
             dst_peer_id,
-            "tcp hole punch initiator accepted and added server tunnel"
+            ?bind_addr,
+            sent,
+            remote_ip = %remote_mapped_addr.ip(),
+            "FakeTCP spray sent, initiator listening"
         );
+        crate::foundation::time::timeout(
+            SWEEP_START_DELAY + SWEEP_WINDOW + SWEEP_DIAL_TIMEOUT,
+            accept_with_mode(
+                listener,
+                self.transport_sink.clone(),
+                dst_peer_id,
+                PunchMode::FakeTcp,
+            ),
+        )
+        .await??;
         Ok(())
     }
 
@@ -771,8 +1555,13 @@ where
                 tracing::debug!(peer_id, "tcp hole punch task collect skip blacklisted");
                 continue;
             }
-            if candidate.has_direct_connection {
+            if candidate.has_direct_connection && !super::extra_punch_pending(peer_id) {
                 tracing::trace!(peer_id, "tcp hole punch task collect skip already has peer");
+                self.backoff.reset(peer_id);
+                continue;
+            }
+            if super::is_udp_only_peer(peer_id) {
+                tracing::trace!(peer_id, "tcp hole punch task collect skip UDP-only peer");
                 continue;
             }
 
@@ -869,16 +1658,25 @@ where
                 server_protocol,
                 peer_source.clone(),
             ));
+        let server = TcpHolePunchServer::new(
+            host.clone(),
+            stun.clone(),
+            socket_context.clone(),
+            transport_sink.clone(),
+            peer_source.faketcp_hole_punching_enabled(),
+        );
         let data = Arc::new(TcpHolePunchConnectorData {
-            host: host.clone(),
-            stun: stun.clone(),
-            socket_context: socket_context.clone(),
+            host,
+            stun,
+            socket_context,
             peer_source: peer_source.clone(),
-            transport_sink: transport_sink.clone(),
+            transport_sink,
             blacklist: TcpHolePunchBlacklist::new(),
+            last_stun_redetect: Default::default(),
+            backoff: server.backoff.clone(),
         });
         Self {
-            server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
+            server,
             client: PeerTaskManager::new_with_external_signal(
                 TcpHolePunchPeerTaskLauncher(data),
                 Some(peer_source.p2p_demand_notify()),
@@ -1063,6 +1861,1090 @@ mod tests {
         ));
     }
 
+    // These doubles exercise Core coordination only; they do not establish a
+    // native FakeTCP session or prove that any NAT permits direct connectivity.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Event {
+        Bind(TcpListenOptions),
+        Connect(TcpConnectOptions),
+        Exchange(TcpHolePunchRequest),
+        Mapping(u16),
+        Connected(url::Url),
+        Accepted(url::Url, SocketAddr),
+        DropListener(SocketAddr),
+        DropConnect(SocketAddr),
+        Spray(SocketAddr, Vec<SocketAddr>),
+        StunRedetect,
+    }
+
+    type Events = Arc<Mutex<Vec<Event>>>;
+
+    struct TestSocket {
+        local: SocketAddr,
+        peer: SocketAddr,
+        fake: bool,
+    }
+
+    impl tokio::io::AsyncRead for TestSocket {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for TestSocket {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl VirtualTcpSocket for TestSocket {
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(self.local)
+        }
+        fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(self.peer)
+        }
+        fn transport_label(&self) -> Option<&str> {
+            self.fake.then_some("faketcp_test")
+        }
+    }
+
+    type TestAcceptSender =
+        Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<(TestSocket, SocketAddr)>>>>;
+
+    struct TestListener {
+        addr: SocketAddr,
+        fake: bool,
+        fail_accept: bool,
+        queued_accept: Option<
+            tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(TestSocket, SocketAddr)>>,
+        >,
+        events: Events,
+    }
+
+    impl Drop for TestListener {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::DropListener(self.addr));
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpListener for TestListener {
+        type Socket = TestSocket;
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+        async fn accept(&self) -> std::io::Result<(TestSocket, SocketAddr)> {
+            if self.fail_accept {
+                return Err(std::io::Error::other("mock capture/accept failure"));
+            }
+            if let Some(queued_accept) = &self.queued_accept {
+                return queued_accept.lock().await.recv().await.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "mock listener closed")
+                });
+            }
+            // Symmetric responder uses a different source port from its mapping.
+            let peer = if self.addr.is_ipv6() {
+                "[2001:db8::2]:39999"
+            } else {
+                "198.51.100.2:39999"
+            }
+            .parse()
+            .unwrap();
+            Ok((
+                TestSocket {
+                    local: self.addr,
+                    peer,
+                    fake: self.fake,
+                },
+                peer,
+            ))
+        }
+    }
+
+    struct TestConnectGuard(SocketAddr, Events);
+
+    impl Drop for TestConnectGuard {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(Event::DropConnect(self.0));
+        }
+    }
+
+    struct TestHost {
+        capable: bool,
+        hold_fake_connect: bool,
+        fail_fake_connect: bool,
+        fail_fake_listen: bool,
+        fail_fake_accept: bool,
+        refuse_connect: bool,
+        addr_in_use: bool,
+        refuse_fake_connects: usize,
+        fake_connects: AtomicUsize,
+        passive_listener: Option<TestAcceptSender>,
+        next_port: AtomicUsize,
+        events: Events,
+    }
+
+    impl TestHost {
+        fn new(capable: bool, events: Events) -> Self {
+            Self {
+                capable,
+                hold_fake_connect: false,
+                fail_fake_connect: false,
+                fail_fake_listen: false,
+                fail_fake_accept: false,
+                refuse_connect: false,
+                addr_in_use: false,
+                refuse_fake_connects: 0,
+                fake_connects: AtomicUsize::new(0),
+                passive_listener: None,
+                next_port: AtomicUsize::new(21000),
+                events,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for TestHost {
+        type Socket = TestSocket;
+        fn supports_faketcp_hole_punch(&self) -> bool {
+            self.capable
+        }
+        async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<TestSocket> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Connect(options.clone()));
+            let fake = options.purpose == TcpSocketPurpose::FakeTcpHolePunch;
+            if fake && self.hold_fake_connect {
+                let _resource =
+                    TestConnectGuard(options.bind.local_addr.unwrap(), self.events.clone());
+                std::future::pending::<()>().await;
+            }
+            if fake && self.fail_fake_connect {
+                anyhow::bail!("mock raw handshake failed");
+            }
+            if self.addr_in_use {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into());
+            }
+            if self.refuse_connect
+                || (fake
+                    && self.fake_connects.fetch_add(1, Ordering::Relaxed)
+                        < self.refuse_fake_connects)
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            }
+            if let Some(passive_listener) = self.passive_listener.as_ref().filter(|_| fake) {
+                let listener = passive_listener.lock().unwrap();
+                let Some(sender) = listener.as_ref() else {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+                };
+                let peer = options.bind.local_addr.unwrap();
+                sender
+                    .send((
+                        TestSocket {
+                            local: bind_addr_for_port(
+                                options.remote_addr.port(),
+                                options.remote_addr.is_ipv6(),
+                            ),
+                            peer,
+                            fake,
+                        },
+                        peer,
+                    ))
+                    .map_err(|_| anyhow::anyhow!("mock passive listener closed"))?;
+            }
+            Ok(TestSocket {
+                local: options.bind.local_addr.unwrap(),
+                peer: options.remote_addr,
+                fake,
+            })
+        }
+        async fn spray_tcp_syn(
+            &self,
+            local: SocketAddr,
+            targets: Vec<SocketAddr>,
+        ) -> anyhow::Result<usize> {
+            let sent = targets.len();
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Spray(local, targets));
+            Ok(sent)
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpListenerFactory for TestHost {
+        type Listener = TestListener;
+        async fn bind_tcp(&self, options: TcpListenOptions) -> anyhow::Result<Arc<TestListener>> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Bind(options.clone()));
+            let fake = options.purpose == TcpListenPurpose::FakeTcpHolePunch;
+            if fake && self.fail_fake_listen {
+                anyhow::bail!("mock raw listener failed");
+            }
+            let mut addr = options.bind.local_addr.unwrap();
+            if addr.port() == 0 {
+                addr.set_port(self.next_port.fetch_add(1, Ordering::Relaxed) as u16);
+            }
+            let queued_accept =
+                if let Some(passive_listener) = self.passive_listener.as_ref().filter(|_| fake) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+                    *passive_listener.lock().unwrap() = Some(sender);
+                    Some(tokio::sync::Mutex::new(receiver))
+                } else {
+                    None
+                };
+            Ok(Arc::new(TestListener {
+                addr,
+                fake,
+                fail_accept: fake && self.fail_fake_accept,
+                queued_accept,
+                events: self.events.clone(),
+            }))
+        }
+    }
+
+    struct TestStun(Events);
+
+    #[async_trait]
+    impl StunInfoProvider for TestStun {
+        fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+            crate::proto::common::StunInfo {
+                tcp_nat_type: NatType::PortRestricted as i32,
+                ..Default::default()
+            }
+        }
+        async fn get_tcp_port_mapping(&self, port: u16) -> anyhow::Result<SocketAddr> {
+            self.0.lock().unwrap().push(Event::Mapping(port));
+            Ok(SocketAddr::new("192.0.2.1".parse().unwrap(), port))
+        }
+        async fn get_udp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unexpected UDP mapping")
+        }
+        fn update_stun_info(&self) {
+            self.0.lock().unwrap().push(Event::StunRedetect);
+        }
+    }
+
+    struct TestRpc {
+        events: Events,
+        // None emulates an old responder; otherwise echo 1 only if offered 1.
+        supported_version: Option<u32>,
+        responder: Option<Arc<TcpHolePunchServer<TestHost>>>,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchRpc for TestRpc {
+        type Controller = BaseController;
+        async fn exchange_mapped_addr(
+            &self,
+            _: BaseController,
+            input: TcpHolePunchRequest,
+        ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+            if let Some(responder) = &self.responder {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Event::Exchange(input.clone()));
+                return responder
+                    .exchange_mapped_addr(BaseController::default(), input)
+                    .await;
+            }
+            let version = self.supported_version.map(|v| {
+                if input.faketcp_version == Some(v) {
+                    v
+                } else {
+                    0
+                }
+            });
+            self.events.lock().unwrap().push(Event::Exchange(input));
+            Ok(TcpHolePunchResponse {
+                listener_mapped_addr: Some(
+                    "198.51.100.2:31000".parse::<SocketAddr>().unwrap().into(),
+                ),
+                faketcp_version: version,
+                round_token: (version == Some(1)).then(|| vec![0x42; 16]),
+            })
+        }
+    }
+
+    struct TestPeers {
+        enabled: bool,
+        events: Events,
+        supported_version: Option<u32>,
+        responder: Option<Arc<TcpHolePunchServer<TestHost>>>,
+        peer_nat_type: NatType,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchPeerSource for TestPeers {
+        fn local_peer_id(&self) -> PeerId {
+            1
+        }
+        fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+            P2pPolicyFlags::default()
+        }
+        fn tcp_hole_punching_disabled(&self) -> bool {
+            false
+        }
+        fn faketcp_hole_punching_enabled(&self) -> bool {
+            self.enabled
+        }
+        fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+            Arc::new(ExternalTaskSignal::new())
+        }
+        async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+            vec![TcpPunchCandidate {
+                peer_id: 2,
+                tcp_nat_type: self.peer_nat_type,
+                feature_flag: None,
+                has_direct_connection: false,
+                has_recent_traffic: true,
+            }]
+        }
+        fn rpc_stub(
+            &self,
+            _: PeerId,
+        ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync> {
+            Box::new(TestRpc {
+                events: self.events.clone(),
+                supported_version: self.supported_version,
+                responder: self.responder.clone(),
+            })
+        }
+    }
+
+    struct TestTransportSink {
+        events: Events,
+        fail_fake_upgrade: bool,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for TestTransportSink {
+        type ConnectedSocket = TestSocket;
+        type AcceptedSocket = TestSocket;
+        async fn add_connected_transport(
+            &self,
+            socket: TestSocket,
+            url: url::Url,
+            _: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            assert_eq!(url.scheme() == "faketcp", socket.fake);
+            self.events.lock().unwrap().push(Event::Connected(url));
+            if socket.fake && self.fail_fake_upgrade {
+                return Err(TcpHolePunchTransportError::Upgrade(anyhow::anyhow!(
+                    "mock upgrade failed"
+                )));
+            }
+            Ok(())
+        }
+        async fn add_accepted_transport(
+            &self,
+            socket: TestSocket,
+            url: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            assert_eq!(url.scheme() == "faketcp", socket.fake);
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Accepted(url, socket.peer));
+            if socket.fake && self.fail_fake_upgrade {
+                return Err(TcpHolePunchTransportError::Upgrade(anyhow::anyhow!(
+                    "mock upgrade failed"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn test_connector(
+        host: TestHost,
+        enabled: bool,
+        supported_version: Option<u32>,
+        fail_fake_upgrade: bool,
+    ) -> TcpHolePunchConnectorData<TestHost, TestPeers> {
+        let events = host.events.clone();
+        TcpHolePunchConnectorData {
+            host: Arc::new(host),
+            stun: Arc::new(TestStun(events.clone())),
+            socket_context: SocketContext::default()
+                .with_socket_mark(Some(7))
+                .with_netns(Some(crate::socket::NetNamespace::new("test-ns"))),
+            peer_source: Arc::new(TestPeers {
+                enabled,
+                events: events.clone(),
+                supported_version,
+                responder: None,
+                peer_nat_type: NatType::PortRestricted,
+            }),
+            transport_sink: Arc::new(TestTransportSink {
+                events,
+                fail_fake_upgrade,
+            }),
+            blacklist: TcpHolePunchBlacklist::new(),
+            last_stun_redetect: Default::default(),
+            backoff: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn faketcp_negotiation_requires_both_flags_host_and_matching_version() {
+        for enabled in [false, true] {
+            for capable in [false, true] {
+                for version in [None, Some(0), Some(1), Some(2), Some(u32::MAX)] {
+                    let mode = PunchMode::negotiate(enabled, capable, version);
+                    assert_eq!(
+                        mode == PunchMode::FakeTcp,
+                        enabled && capable && version == Some(1)
+                    );
+                }
+            }
+        }
+        for response in [None, Some(0)] {
+            assert_eq!(
+                PunchMode::from_response(1, response).unwrap(),
+                PunchMode::Tcp
+            );
+        }
+        assert!(PunchMode::from_response(0, Some(1)).is_err());
+        assert!(PunchMode::from_response(1, Some(2)).is_err());
+    }
+
+    #[test]
+    fn faketcp_rpc_decodes_old_wire_messages_as_tcp() {
+        use prost::Message as _;
+        // Empty response and request contain no experimental field, as in v2.7.0.
+        let response = TcpHolePunchResponse::decode(&[][..]).unwrap();
+        assert_eq!(
+            PunchMode::from_response(1, response.faketcp_version).unwrap(),
+            PunchMode::Tcp
+        );
+        let request = TcpHolePunchRequest::decode(&[][..]).unwrap();
+        assert_eq!(
+            PunchMode::negotiate(true, true, request.faketcp_version),
+            PunchMode::Tcp
+        );
+        assert_eq!(request.previous_round_token, None);
+        assert_eq!(response.round_token, None);
+        let new = TcpHolePunchRequest {
+            connector_mapped_addr: None,
+            faketcp_version: Some(1),
+            previous_round_token: None,
+            sweep: None,
+        };
+        assert_eq!(new.encode_to_vec(), vec![0x10, 0x01]);
+    }
+
+    #[tokio::test]
+    async fn faketcp_responder_negotiates_before_selecting_socket_purpose() {
+        for enabled in [false, true] {
+            for capable in [false, true] {
+                for version in [None, Some(0), Some(1), Some(2)] {
+                    let events = Events::default();
+                    let host = Arc::new(TestHost::new(capable, events.clone()));
+                    let server = TcpHolePunchServer::new(
+                        host,
+                        Arc::new(TestStun(events.clone())),
+                        SocketContext::default(),
+                        Arc::new(TestTransportSink {
+                            events: events.clone(),
+                            fail_fake_upgrade: false,
+                        }),
+                        enabled,
+                    );
+                    server.stopping.store(false, Ordering::Release);
+                    let response = server
+                        .exchange_mapped_addr(
+                            BaseController::default(),
+                            TcpHolePunchRequest {
+                                connector_mapped_addr: Some(
+                                    "198.51.100.2:31000".parse::<SocketAddr>().unwrap().into(),
+                                ),
+                                faketcp_version: version,
+                                previous_round_token: None,
+                                sweep: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let expected = PunchMode::negotiate(enabled, capable, version);
+                    assert_eq!(response.faketcp_version, Some(expected.version()));
+                    assert_eq!(
+                        response.round_token.as_ref().map(Vec::len),
+                        (expected == PunchMode::FakeTcp).then_some(16)
+                    );
+                    let mut tasks =
+                        std::mem::replace(&mut *server.tasks.lock().unwrap(), JoinSet::new());
+                    while let Some(result) = tasks.join_next().await {
+                        result.unwrap();
+                    }
+                    assert!(server.active_rounds.is_empty());
+                    let events = events.lock().unwrap();
+                    assert!(
+                        events
+                            .iter()
+                            .any(|event| matches!(event, Event::Connect(options)
+                        if options.purpose == expected.connect_purpose()))
+                    );
+                    assert!(events.iter().any(|event| matches!(event, Event::Connected(url)
+                        if url.scheme() == expected.url("198.51.100.2:31000".parse().unwrap()).scheme())));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_responder_retry_spans_active_timeout_and_delayed_listener() {
+        let initiator_events = Events::default();
+        let responder_events = Events::default();
+        let passive_listener = TestAcceptSender::default();
+        let mut responder_host = TestHost::new(true, responder_events.clone());
+        responder_host.next_port = AtomicUsize::new(31000);
+        responder_host.passive_listener = Some(passive_listener.clone());
+        let server = TcpHolePunchServer::new(
+            Arc::new(responder_host),
+            Arc::new(TestStun(responder_events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: responder_events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+        );
+        server.stopping.store(false, Ordering::Release);
+        let mut initiator_host = TestHost::new(true, initiator_events.clone());
+        initiator_host.hold_fake_connect = true;
+        initiator_host.passive_listener = Some(passive_listener);
+        let mut data = test_connector(initiator_host, true, Some(1), false);
+        data.peer_source = Arc::new(TestPeers {
+            enabled: true,
+            events: initiator_events.clone(),
+            supported_version: Some(1),
+            responder: Some(server.clone()),
+            peer_nat_type: NatType::PortRestricted,
+        });
+
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), data.do_punch_as_initiator(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tasks = std::mem::replace(&mut *server.tasks.lock().unwrap(), JoinSet::new());
+        assert_eq!(tasks.len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tasks.join_next().await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(tasks.is_empty());
+        assert!(server.active_rounds.is_empty());
+
+        let responder_events = responder_events.lock().unwrap();
+        let responder_connects: Vec<_> = responder_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connect(options) => Some(options),
+                _ => None,
+            })
+            .collect();
+        assert!(responder_connects.len() > 5);
+        assert!(
+            responder_connects
+                .iter()
+                .all(|options| options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
+        );
+        assert_eq!(
+            responder_events
+                .iter()
+                .filter(|event| matches!(event, Event::Connected(url) if url.scheme() == "faketcp"))
+                .count(),
+            1
+        );
+        assert!(
+            !responder_events
+                .iter()
+                .any(|event| matches!(event, Event::Accepted(..)))
+        );
+
+        let initiator_events = initiator_events.lock().unwrap();
+        let requests: Vec<_> = initiator_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Exchange(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].faketcp_version, Some(1));
+        assert_eq!(requests[0].previous_round_token, None);
+        let connects: Vec<_> = initiator_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connect(options) => Some(options),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(connects.len(), 2);
+        assert!(
+            connects
+                .iter()
+                .all(|options| options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
+        );
+        assert!(
+            initiator_events
+                .iter()
+                .any(|event| matches!(event, Event::DropConnect(_)))
+        );
+        assert_eq!(
+            initiator_events
+                .iter()
+                .filter(|event| matches!(event, Event::Accepted(url, peer)
+                if url.scheme() == "faketcp" && peer.port() == 31000))
+                .count(),
+            1
+        );
+        assert!(
+            !initiator_events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(_)))
+        );
+        // Each unanswered dial times out after 3s, and the second ends the dial window; the
+        // passive bind takes another 1s.
+        assert!(start.elapsed() >= Duration::from_secs(7));
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_initiator_dials_again_after_a_refused_dial() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = 2;
+        let data = test_connector(host, true, Some(1), false);
+        let start = tokio::time::Instant::now();
+        data.do_punch_as_initiator(2).await.unwrap();
+        // A refused dial returns at once; the next follows after the loop's short pause.
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let events = events.lock().unwrap();
+        let dials: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connect(options) => Some(options.bind.local_addr.unwrap().port()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dials, [21000; 3]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(url) if url.scheme() == "faketcp"))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Accepted(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_initiator_listens_once_its_dials_are_used_up() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = usize::MAX;
+        let data = test_connector(host, true, Some(1), false);
+        data.do_punch_as_initiator(2).await.unwrap();
+
+        let events = events.lock().unwrap();
+        let dials = events
+            .iter()
+            .filter(|event| matches!(event, Event::Connect(_)))
+            .count();
+        assert_eq!(dials, INITIATOR_DIALS as usize);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Accepted(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_responder_retry_preserves_five_attempt_tcp_limit() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_connect = true;
+        let server = TcpHolePunchServer::new(
+            Arc::new(host),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+        );
+        server.stopping.store(false, Ordering::Release);
+        let start = tokio::time::Instant::now();
+        let response = server
+            .exchange_mapped_addr(
+                BaseController::default(),
+                TcpHolePunchRequest {
+                    connector_mapped_addr: Some(
+                        "198.51.100.2:31000".parse::<SocketAddr>().unwrap().into(),
+                    ),
+                    faketcp_version: Some(0),
+                    previous_round_token: None,
+                    sweep: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(0));
+        assert_eq!(response.round_token, None);
+        let mut tasks = std::mem::replace(&mut *server.tasks.lock().unwrap(), JoinSet::new());
+        assert_eq!(tasks.len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tasks.join_next().await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(tasks.is_empty());
+        assert!(server.active_rounds.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let events = events.lock().unwrap();
+        let connects: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connect(options) => Some(options),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(connects.len(), 5);
+        assert!(
+            connects
+                .iter()
+                .all(|options| options.purpose == TcpSocketPurpose::HolePunch)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(_) | Event::Accepted(..)))
+        );
+    }
+
+    #[tokio::test]
+    async fn faketcp_round_is_drained_before_tcp_fallback_and_on_stop() {
+        for fallback in [false, true] {
+            let events = Events::default();
+            let mut host = TestHost::new(true, events.clone());
+            host.hold_fake_connect = true;
+            let server = TcpHolePunchServer::new(
+                Arc::new(host),
+                Arc::new(TestStun(events.clone())),
+                SocketContext::default(),
+                Arc::new(TestTransportSink {
+                    events: events.clone(),
+                    fail_fake_upgrade: false,
+                }),
+                true,
+            );
+            server.stopping.store(false, Ordering::Release);
+            let response = server
+                .exchange_mapped_addr(
+                    BaseController::default(),
+                    TcpHolePunchRequest {
+                        connector_mapped_addr: Some(
+                            "198.51.100.2:31000".parse::<SocketAddr>().unwrap().into(),
+                        ),
+                        faketcp_version: Some(1),
+                        previous_round_token: None,
+                        sweep: None,
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|event| matches!(event, Event::Connect(_)))
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(server.active_rounds.len(), 1);
+            if fallback {
+                let response = server
+                    .exchange_mapped_addr(
+                        BaseController::default(),
+                        TcpHolePunchRequest {
+                            connector_mapped_addr: Some(
+                                "198.51.100.2:31001".parse::<SocketAddr>().unwrap().into(),
+                            ),
+                            faketcp_version: Some(0),
+                            previous_round_token: response.round_token,
+                            sweep: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.faketcp_version, Some(0));
+                assert_eq!(response.round_token, None);
+            }
+            server.begin_stop();
+            server.stop().await;
+            assert!(server.active_rounds.is_empty());
+            let events = events.lock().unwrap();
+            let dropped = events
+                .iter()
+                .position(|event| matches!(event, Event::DropConnect(_)))
+                .unwrap();
+            if fallback {
+                let mapping = events
+                    .iter()
+                    .position(|event| matches!(event, Event::Mapping(21001)))
+                    .unwrap();
+                assert!(
+                    dropped < mapping,
+                    "old FakeTCP future must drop before mapping TCP"
+                );
+            }
+            assert!(
+                !events.iter().any(
+                    |event| matches!(event, Event::Connected(url) if url.scheme() == "faketcp")
+                )
+            );
+        }
+        assert!(decode_round_token(vec![0; 15]).is_err());
+    }
+
+    #[tokio::test]
+    async fn faketcp_initiator_keeps_old_disabled_and_unsupported_peers_on_tcp() {
+        for (enabled, capable, response, fake) in [
+            (false, true, Some(1), false),
+            (true, false, Some(1), false),
+            (true, true, None, false),
+            (true, true, Some(0), false),
+            (true, true, Some(2), false),
+            (true, true, Some(1), true),
+        ] {
+            let events = Events::default();
+            let data = test_connector(
+                TestHost::new(capable, events.clone()),
+                enabled,
+                response,
+                false,
+            );
+            data.do_punch_as_initiator(2).await.unwrap();
+            let events = events.lock().unwrap();
+            let connect = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Connect(options) => Some(options),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(connect.purpose == TcpSocketPurpose::FakeTcpHolePunch, fake);
+            assert_eq!(connect.bind.local_addr.unwrap().port(), 21000);
+            assert_eq!(connect.bind.context.socket_mark, Some(7));
+            assert_eq!(
+                connect.bind.context.netns.as_ref().unwrap().token(),
+                "test-ns"
+            );
+            assert!(connect.bind.need_protect);
+            assert!(connect.bind.only_v6);
+        }
+    }
+
+    #[tokio::test]
+    async fn faketcp_passive_path_uses_same_mode_and_allows_symmetric_source_port() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.fail_fake_connect = true;
+        let data = test_connector(host, true, Some(1), false);
+        data.do_punch_as_initiator(2).await.unwrap();
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Bind(options)
+            if options.purpose == TcpListenPurpose::FakeTcpHolePunch
+            && options.bind.local_addr.unwrap().port() == 21000
+            && options.bind.context.socket_mark == Some(7)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Accepted(url, peer)
+            if url.as_str() == "faketcp://0.0.0.0:21000" && peer.port() == 39999))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Exchange(_)))
+                .count(),
+            1
+        );
+    }
+
+    struct StalledFakeSink(TestTransportSink);
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for StalledFakeSink {
+        type ConnectedSocket = TestSocket;
+        type AcceptedSocket = TestSocket;
+        async fn add_connected_transport(
+            &self,
+            socket: TestSocket,
+            url: url::Url,
+            admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            if socket.fake {
+                std::future::pending::<()>().await;
+            }
+            self.0.add_connected_transport(socket, url, admission).await
+        }
+        async fn add_accepted_transport(
+            &self,
+            socket: TestSocket,
+            url: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            if socket.fake {
+                std::future::pending::<()>().await;
+            }
+            self.0.add_accepted_transport(socket, url).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_upgrade_timeout_fails_round_instead_of_hanging() {
+        let events = Events::default();
+        let mut data = test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
+        data.transport_sink = Arc::new(StalledFakeSink(TestTransportSink {
+            events: events.clone(),
+            fail_fake_upgrade: false,
+        }));
+        let start = tokio::time::Instant::now();
+        assert!(data.do_punch_as_initiator(2).await.is_err());
+        assert!(start.elapsed() >= FAKETCP_ROUND_TIMEOUT);
+        assert_no_tcp_fallback(&events.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn faketcp_failures_release_listener_without_tcp_fallback() {
+        // Raw setup, passive accept, and protocol-upgrade failures all end the round.
+        for failure in 0..3 {
+            let events = Events::default();
+            let mut host = TestHost::new(true, events.clone());
+            host.fail_fake_connect = failure != 2;
+            host.fail_fake_listen = failure == 0;
+            host.fail_fake_accept = failure == 1;
+            let data = test_connector(host, true, Some(1), failure == 2);
+            assert!(data.do_punch_as_initiator(2).await.is_err());
+            let events = events.lock().unwrap();
+            assert_no_tcp_fallback(&events);
+            if failure != 0 {
+                assert!(events.iter().any(
+                    |event| matches!(event, Event::DropListener(addr) if addr.port() == 21000)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_rounds_request_one_nat_redetect_per_interval() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.fail_fake_connect = true;
+        host.fail_fake_listen = true;
+        let data = test_connector(host, true, Some(1), false);
+        for _ in 0..3 {
+            assert!(data.do_punch_as_initiator(2).await.is_err());
+        }
+        let redetects = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::StunRedetect))
+            .count();
+        assert_eq!(redetects, 1);
+    }
+
+    fn assert_no_tcp_fallback(events: &[Event]) {
+        let requests: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Exchange(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].faketcp_version, Some(1));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Connect(options)
+            if options.purpose == TcpSocketPurpose::HolePunch))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(url)
+            if url.scheme() == "tcp"))
+        );
+    }
+
+    #[test]
+    fn faketcp_rejects_malformed_mappings_and_preserves_ipv6_passive_options() {
+        for text in ["0.0.0.0:1234", "224.0.0.1:1234", "192.0.2.1:0"] {
+            assert!(decode_mapped_addr(text.parse::<SocketAddr>().unwrap().into()).is_err());
+        }
+        let mut malformed: crate::proto::common::SocketAddr =
+            "192.0.2.1:1234".parse::<SocketAddr>().unwrap().into();
+        malformed.port = 65537;
+        assert!(decode_mapped_addr(malformed).is_err());
+        assert!(validate_mapped_addr("[2001:db8::1]:1234".parse().unwrap(), false).is_err());
+        let addr = "[::]:2345".parse().unwrap();
+        let options = fallback_listener_options(SocketContext::default(), addr, PunchMode::FakeTcp);
+        assert_eq!(options.bind.local_addr, Some(addr));
+        assert_eq!(options.bind.context.ip_version, IpVersion::V6);
+        assert_eq!(options.purpose, TcpListenPurpose::FakeTcpHolePunch);
+        assert_eq!(PunchMode::FakeTcp.url(addr).as_str(), "faketcp://[::]:2345");
+    }
+
     #[test]
     fn bind_address_tracks_requested_family_and_port() {
         assert_eq!(
@@ -1073,12 +2955,419 @@ mod tests {
     }
 
     #[test]
+    fn spray_targets_are_distinct_unprivileged_ports_of_the_peer() {
+        let ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let targets = spray_targets(ip, SPRAY_PORTS);
+        assert_eq!(targets.len(), SPRAY_PORTS);
+        assert!(
+            targets
+                .iter()
+                .all(|target| target.ip() == ip && target.port() >= SPRAY_FIRST_PORT)
+        );
+        let ports: std::collections::HashSet<_> = targets.iter().map(SocketAddr::port).collect();
+        assert_eq!(ports.len(), SPRAY_PORTS);
+    }
+
+    fn test_server(host: TestHost) -> Arc<TcpHolePunchServer<TestHost>> {
+        let events = host.events.clone();
+        let server = TcpHolePunchServer::new(
+            Arc::new(host),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events,
+                fail_fake_upgrade: false,
+            }),
+            true,
+        );
+        server.stopping.store(false, Ordering::Release);
+        server
+    }
+
+    async fn run_sweep_round(server: &TcpHolePunchServer<TestHost>) {
+        let response = server
+            .exchange_mapped_addr(
+                BaseController::default(),
+                TcpHolePunchRequest {
+                    connector_mapped_addr: Some(
+                        "198.51.100.2:31000".parse::<SocketAddr>().unwrap().into(),
+                    ),
+                    faketcp_version: Some(1),
+                    previous_round_token: None,
+                    sweep: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(1));
+        let mut tasks = std::mem::replace(&mut *server.tasks.lock().unwrap(), JoinSet::new());
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+
+    fn sweep_dial_ports(events: &[Event]) -> Vec<u16> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connect(options) => {
+                    assert_eq!(options.purpose, TcpSocketPurpose::FakeTcpHolePunch);
+                    assert_eq!(options.remote_addr, "198.51.100.2:31000".parse().unwrap());
+                    Some(options.bind.local_addr.unwrap().port())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_sweep_dials_fresh_ports_until_one_passes() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = 100;
+        let server = test_server(host);
+        let start = tokio::time::Instant::now();
+        run_sweep_round(&server).await;
+        assert!(start.elapsed() >= SWEEP_START_DELAY);
+
+        let events = events.lock().unwrap();
+        let ports = sweep_dial_ports(&events);
+        assert!(ports.len() > 100);
+        let distinct: std::collections::HashSet<_> = ports.iter().collect();
+        assert_eq!(distinct.len(), ports.len());
+        let connected: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connected(url) => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(connected, ["faketcp://198.51.100.2:31000"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_sweep_reaches_attempt_cap_when_dials_go_unanswered() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        run_sweep_round(&test_server(host)).await;
+
+        assert_eq!(
+            sweep_dial_ports(&events.lock().unwrap()).len(),
+            SWEEP_ATTEMPTS as usize
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_sweep_stops_at_attempt_cap() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = usize::MAX;
+        run_sweep_round(&test_server(host)).await;
+
+        let events = events.lock().unwrap();
+        assert_eq!(sweep_dial_ports(&events).len(), SWEEP_ATTEMPTS as usize);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn faketcp_initiator_sprays_before_listening_only_for_a_symmetric_peer() {
+        for peer_nat_type in [NatType::Symmetric, NatType::PortRestricted] {
+            let symmetric = peer_nat_type == NatType::Symmetric;
+            let events = Events::default();
+            let mut data =
+                test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
+            data.peer_source = Arc::new(TestPeers {
+                enabled: true,
+                events: events.clone(),
+                supported_version: Some(1),
+                responder: None,
+                peer_nat_type,
+            });
+            data.do_punch_as_initiator(2).await.unwrap();
+
+            let events = events.lock().unwrap();
+            let request = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Exchange(request) => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(request.sweep, symmetric.then_some(true));
+            let peer_ip: IpAddr = "198.51.100.2".parse().unwrap();
+            let spray = events.iter().position(|event| {
+                matches!(event, Event::Spray(local, targets)
+                    if *local == "0.0.0.0:21000".parse().unwrap()
+                    && targets.len() == SPRAY_PORTS
+                    && targets.iter().all(|target| target.ip() == peer_ip))
+            });
+            assert_eq!(spray.is_some(), symmetric);
+            if let Some(spray) = spray {
+                let listen = events
+                    .iter()
+                    .position(|event| {
+                        matches!(event, Event::Bind(options)
+                            if options.purpose == TcpListenPurpose::FakeTcpHolePunch
+                            && options.bind.local_addr.unwrap().port() == 21000)
+                    })
+                    .unwrap();
+                assert!(spray < listen);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, Event::Connect(options)
+                    if options.purpose == TcpSocketPurpose::FakeTcpHolePunch))
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, Event::Accepted(url, _)
+                    if url.as_str() == "faketcp://0.0.0.0:21000"))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn symmetric_tcp_nat_variants_are_ineligible_initiators() {
         assert!(is_symmetric_tcp_nat(NatType::Symmetric));
         assert!(is_symmetric_tcp_nat(NatType::SymmetricEasyInc));
         assert!(is_symmetric_tcp_nat(NatType::SymmetricEasyDec));
         assert!(!is_symmetric_tcp_nat(NatType::PortRestricted));
         assert!(!is_symmetric_tcp_nat(NatType::Unknown));
+    }
+
+    fn faketcp_request() -> TcpHolePunchRequest {
+        TcpHolePunchRequest {
+            connector_mapped_addr: Some("198.51.100.2:31000".parse::<SocketAddr>().unwrap().into()),
+            faketcp_version: Some(1),
+            previous_round_token: None,
+            sweep: None,
+        }
+    }
+
+    fn from_peer(peer_id: PeerId) -> BaseController {
+        BaseController {
+            from_peer_id: Some(peer_id),
+            ..Default::default()
+        }
+    }
+
+    async fn drain_rounds(server: &TcpHolePunchServer<TestHost>) {
+        let mut tasks = std::mem::replace(&mut *server.tasks.lock().unwrap(), JoinSet::new());
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+
+    fn dials(events: &Events) -> usize {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::Connect(_)))
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn punch_backoff_doubles_to_its_cap_and_resets() {
+        let delays: Vec<_> = (1..=9).map(|n| PunchBackoff::delay(n).as_secs()).collect();
+        assert_eq!(delays, [2, 4, 8, 16, 32, 64, 120, 120, 120]);
+        assert_eq!(PunchBackoff::delay(u32::MAX), PUNCH_BACKOFF_MAX);
+
+        let backoff = PunchBackoff::default();
+        assert_eq!(backoff.remaining(2, Duration::ZERO), Duration::ZERO);
+        for _ in 0..3 {
+            backoff.failed(2, Duration::ZERO, "initiator");
+        }
+        assert_eq!(backoff.remaining(2, Duration::ZERO), Duration::from_secs(8));
+        assert_eq!(
+            backoff.remaining(2, Duration::from_secs(5)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(backoff.remaining(3, Duration::ZERO), Duration::ZERO);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert_eq!(backoff.remaining(2, Duration::ZERO), Duration::ZERO);
+        backoff.failed(2, SPRAY_ROUND_INTERVAL, "initiator");
+        assert_eq!(backoff.remaining(2, Duration::ZERO), SPRAY_ROUND_INTERVAL);
+        backoff.reset(2);
+        assert_eq!(backoff.remaining(2, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_initiator_rounds_space_out_by_the_peer_backoff() {
+        // Ordinary rounds follow the doubling schedule; spray rounds stay a spray interval apart.
+        for (peer_nat_type, run_for, expected_rounds) in [
+            (NatType::PortRestricted, Duration::from_secs(60), 5), // t = 1, 3, 7, 15, 31 s
+            (NatType::Symmetric, Duration::from_secs(130), 3),     // t = 1, 61, 121 s
+        ] {
+            let events = Events::default();
+            let mut host = TestHost::new(true, events.clone());
+            host.fail_fake_connect = true;
+            host.fail_fake_listen = true;
+            let mut data = test_connector(host, true, Some(1), false);
+            data.peer_source = Arc::new(TestPeers {
+                enabled: true,
+                events: events.clone(),
+                supported_version: Some(1),
+                responder: None,
+                peer_nat_type,
+            });
+            let data = Arc::new(data);
+            assert!(
+                tokio::time::timeout(run_for, data.clone().punch_as_initiator(2))
+                    .await
+                    .is_err()
+            );
+            let rounds = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, Event::Exchange(_)))
+                .count();
+            assert_eq!(rounds, expected_rounds, "{peer_nat_type:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requested_extra_rounds_run_once_and_count_as_one_failure() {
+        // A peer of its own: the request is process-wide.
+        const PEER: PeerId = 4242;
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.fail_fake_connect = true;
+        host.fail_fake_listen = true;
+        let data = Arc::new(test_connector(host, true, Some(1), false));
+
+        crate::connectivity::hole_punch::request_extra_punches(PEER, 8);
+        assert!(crate::connectivity::hole_punch::extra_punch_pending(PEER));
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            data.clone().punch_as_initiator(PEER),
+        )
+        .await
+        .expect("the failed rounds are not retried")
+        .unwrap();
+        let rounds = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::Exchange(_)))
+            .count();
+        assert_eq!(rounds, 8);
+        assert_eq!(
+            data.backoff.remaining(PEER, Duration::ZERO),
+            PUNCH_BACKOFF_BASE
+        );
+        assert!(!crate::connectivity::hole_punch::extra_punch_pending(PEER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_extra_spray_round_runs_alone() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.fail_fake_connect = true;
+        host.fail_fake_listen = true;
+        let mut data = test_connector(host, true, Some(1), false);
+        data.peer_source = Arc::new(TestPeers {
+            enabled: true,
+            events: events.clone(),
+            supported_version: Some(1),
+            responder: None,
+            peer_nat_type: NatType::Symmetric,
+        });
+
+        // The test peer source lists peer 2, here behind a symmetric NAT.
+        tokio::time::timeout(Duration::from_secs(60), data.punch_extra_rounds(2, 8))
+            .await
+            .unwrap();
+        let rounds = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::Exchange(_)))
+            .count();
+        assert_eq!(rounds, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn responder_declines_early_rounds_without_blacklisting_and_records_outcomes() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_connect = true;
+        let server = test_server(host);
+        for _ in 0..5 {
+            server.backoff.failed(2, Duration::ZERO, "responder");
+        }
+
+        // Next round in 32 s: declined with an error the initiator retries on, before any port,
+        // mapping or dial is used.
+        let declined = server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap_err();
+        assert!(!matches!(
+            declined,
+            rpc_types::error::Error::InvalidServiceKey(..)
+        ));
+        assert!(events.lock().unwrap().is_empty());
+        // Other peers are unaffected.
+        server
+            .exchange_mapped_addr(from_peer(3), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+
+        // With one round of slack left of the wait, the round runs; refused dials fail it.
+        let wait = server.backoff.remaining(2, FAKETCP_ROUND_TIMEOUT);
+        assert!(!wait.is_zero());
+        tokio::time::advance(wait).await;
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+        assert_eq!(
+            server.backoff.remaining(2, Duration::ZERO),
+            PunchBackoff::delay(6)
+        );
+
+        // A round that connects starts the peer over.
+        let server = test_server(TestHost::new(true, Events::default()));
+        for _ in 0..3 {
+            server.backoff.failed(2, Duration::ZERO, "responder");
+        }
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+        assert_eq!(server.backoff.remaining(2, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn responder_ends_the_connect_loop_when_the_tuple_is_in_use() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.addr_in_use = true;
+        let server = test_server(host);
+        let start = tokio::time::Instant::now();
+        server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+        assert_eq!(dials(&events), 1);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            server.backoff.remaining(2, Duration::ZERO),
+            PunchBackoff::delay(1)
+        );
     }
 
     #[test]
@@ -1098,7 +3387,7 @@ mod tests {
             .with_socket_mark(Some(0))
             .with_netns(Some(crate::socket::NetNamespace::new("test-netns")));
 
-        let options = fallback_listener_options(context, bind_addr);
+        let options = fallback_listener_options(context, bind_addr, PunchMode::Tcp);
 
         assert_eq!(
             options.purpose,
@@ -1117,7 +3406,7 @@ mod tests {
             Some("test-netns")
         );
         assert!(options.bind.only_v6);
-        assert_eq!(options.bind.reuse_addr, None);
-        assert!(!options.bind.reuse_port);
+        assert_eq!(options.bind.reuse_addr, Some(true));
+        assert!(options.bind.reuse_port);
     }
 }

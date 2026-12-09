@@ -42,6 +42,8 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 pub enum TcpSocketPurpose {
     DirectConnect,
     FakeTcp,
+    /// Negotiated experimental FakeTCP using the hole-punch mapping and bind.
+    FakeTcpHolePunch,
     HolePunch,
     ManualConnect,
     ProxyNat,
@@ -209,7 +211,24 @@ impl TcpConnectOptions {
 pub trait VirtualTcpSocketFactory: Send + Sync + 'static {
     type Socket: VirtualTcpSocket;
 
+    /// True only when both fixed-bind FakeTCP connect and accept are supported.
+    /// Portable and existing host implementations remain TCP-only by default.
+    fn supports_faketcp_hole_punch(&self) -> bool {
+        false
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket>;
+
+    /// Sends one SYN from `local` to each target and keeps no connection, so a port-restricted
+    /// NAT in front of this host admits a later inbound SYN from any of those addresses.
+    /// Returns how many SYNs left.
+    async fn spray_tcp_syn(
+        &self,
+        _local: SocketAddr,
+        _targets: Vec<SocketAddr>,
+    ) -> anyhow::Result<usize> {
+        anyhow::bail!("TCP SYN spray is not supported by this host")
+    }
 }
 
 #[async_trait]
@@ -225,6 +244,8 @@ pub trait VirtualTcpListener: Send + Sync + 'static {
 pub enum TcpListenPurpose {
     DirectConnect,
     HolePunch,
+    /// Accept a genuine FakeTCP endpoint on the negotiated hole-punch port.
+    FakeTcpHolePunch,
     ManualConnect,
     ProxyNat,
     Socks5,
@@ -529,6 +550,47 @@ mod tests {
             self.binds.lock().unwrap().push(options);
             Ok(self.listener.clone())
         }
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualTcpSocketFactory for MockTcpListenerFactory {
+        type Socket = MockTcpSocket;
+
+        async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            anyhow::bail!("mock connect is not implemented")
+        }
+    }
+
+    #[test]
+    fn faketcp_hole_punch_capability_defaults_off_and_preserves_full_bind() {
+        let local = "0.0.0.0:23456".parse().unwrap();
+        let remote = "192.0.2.1:34567".parse().unwrap();
+        let factory = MockTcpListenerFactory::new(Arc::new(MockTcpListener::new(local, vec![])));
+        assert!(!factory.supports_faketcp_hole_punch());
+        let bind = TcpBindOptions::default()
+            .with_local_addr(Some(local))
+            .with_context(
+                SocketContext::default()
+                    .with_socket_mark(Some(0))
+                    .with_netns(Some(crate::socket::NetNamespace::new("ns1"))),
+            )
+            .with_bind_device(Some("eth1".into()))
+            .with_reuse_addr(true)
+            .with_reuse_port(true)
+            .with_need_protect(false);
+        let options = TcpConnectOptions::hole_punch(remote, Some(local))
+            .with_purpose(TcpSocketPurpose::FakeTcpHolePunch)
+            .with_bind(bind.clone());
+        assert_eq!(options.bind, bind);
+        assert_eq!(options.purpose, TcpSocketPurpose::FakeTcpHolePunch);
+        let listen = TcpListenOptions {
+            bind: bind.clone(),
+            purpose: TcpListenPurpose::FakeTcpHolePunch,
+        };
+        let restored: TcpListenOptions =
+            serde_json::from_str(&serde_json::to_string(&listen).unwrap()).unwrap();
+        assert_eq!(restored.bind, bind);
+        assert_eq!(restored.purpose, TcpListenPurpose::FakeTcpHolePunch);
     }
 
     #[test]

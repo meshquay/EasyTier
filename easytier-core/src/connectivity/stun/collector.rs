@@ -29,7 +29,7 @@ use crate::{
 
 use super::client::{
     HostResolverIter, StunDnsRuntime, StunNatTypeDetectResult, StunSocketRuntime,
-    TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
+    TcpNatTypeDetector, UdpNatTypeDetector, held_tcp_bind_request, stun_udp_bind_options,
     udp_bind_request,
 };
 
@@ -59,8 +59,21 @@ pub trait StunInfoProvider: Send + Sync {
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
+    /// The public address of `local_port` and a hold that keeps it: some NATs
+    /// free a TCP mapping with its last connection, so a punch round keeps the
+    /// hold until it ends.
+    async fn hold_tcp_port_mapping(
+        &self,
+        local_port: u16,
+    ) -> anyhow::Result<(SocketAddr, TcpMappingHold)> {
+        Ok((self.get_tcp_port_mapping(local_port).await?, Box::new(())))
+    }
+
     fn update_stun_info(&self);
 }
+
+/// Keeps a TCP port mapping alive while it lives.
+pub type TcpMappingHold = Box<dyn Send>;
 
 #[async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
@@ -426,6 +439,13 @@ where
     }
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
+        Ok(self.hold_tcp_port_mapping(local_port).await?.0)
+    }
+
+    async fn hold_tcp_port_mapping(
+        &self,
+        local_port: u16,
+    ) -> anyhow::Result<(SocketAddr, TcpMappingHold)> {
         self.start_stun_routine();
         let mut servers = self
             .tcp_nat_test_result
@@ -453,7 +473,7 @@ where
         }
 
         for server in servers {
-            match tcp_bind_request(
+            match held_tcp_bind_request(
                 self.runtime.clone(),
                 self.tcp_socket_context.clone(),
                 server,
@@ -461,9 +481,9 @@ where
             )
             .await
             {
-                Ok(response) => {
+                Ok((response, connection)) => {
                     if let Some(mapped_addr) = response.mapped_socket_addr {
-                        return Ok(mapped_addr);
+                        return Ok((mapped_addr, Box::new(connection)));
                     }
                 }
                 Err(error) => tracing::warn!(?server, ?error, "tcp stun bind request failed"),

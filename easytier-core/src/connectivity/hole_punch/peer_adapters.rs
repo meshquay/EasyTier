@@ -52,15 +52,26 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 let Ok(udp_nat_type) = crate::proto::common::NatType::try_from(udp_nat_type) else {
                     return None;
                 };
+                let tcp_nat_type = route
+                    .stun_info
+                    .as_ref()
+                    .map(|info| info.tcp_nat_type)
+                    .and_then(|nat_type| NatType::try_from(nat_type).ok())
+                    .unwrap_or(NatType::Unknown);
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
+                    tcp_nat_type,
                     feature_flag: route.feature_flag,
                     has_direct_connection: peer_map.has_peer(route.peer_id),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
             .collect()
+    }
+
+    fn faketcp_hole_punching_enabled(&self) -> bool {
+        PeerManagerCore::faketcp_hole_punching_enabled(self)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
@@ -134,6 +145,10 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::tcp_hole_punching_disabled(self)
     }
 
+    fn faketcp_hole_punching_enabled(&self) -> bool {
+        PeerManagerCore::faketcp_hole_punching_enabled(self)
+    }
+
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
         PeerManagerCore::p2p_demand_notify(self)
     }
@@ -141,6 +156,9 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
+        // A UDP punch is FakeTCP's fallback, so a peer reached only through
+        // one is still FakeTCP's to punch.
+        let faketcp_first = PeerManagerCore::faketcp_hole_punching_enabled(self);
         self.list_route_snapshots()
             .await
             .into_iter()
@@ -153,7 +171,11 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
                 feature_flag: route.feature_flag,
-                has_direct_connection: peer_map.has_peer(route.peer_id),
+                has_direct_connection: if faketcp_first {
+                    peer_map.has_peer_beyond_udp_punch(route.peer_id)
+                } else {
+                    peer_map.has_peer(route.peer_id)
+                },
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()

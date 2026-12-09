@@ -1,10 +1,19 @@
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
 use crate::{
     config::{P2pPolicyFlags, PeerId},
     proto::common::{NatType, PeerFeatureFlag},
 };
 
 use super::{
-    super::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
+    super::{
+        policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
+        tcp::is_symmetric_tcp_nat,
+    },
     UdpNatType,
 };
 
@@ -12,9 +21,56 @@ use super::{
 pub struct UdpPunchCandidate {
     pub peer_id: PeerId,
     pub udp_nat_type: NatType,
+    pub tcp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
+}
+
+/// How long a peer goes without a direct connection before UDP punching joins
+/// FakeTCP punching: long enough for two FakeTCP rounds.
+pub const UDP_FALLBACK_AFTER: Duration = Duration::from_secs(120);
+
+/// With FakeTCP punching on, UDP punching is the fallback. A peer gets it at
+/// once when both TCP NATs are symmetric, since no FakeTCP round can start
+/// between them, and otherwise after `UDP_FALLBACK_AFTER` without a direct
+/// connection. FakeTCP keeps punching meanwhile and replaces the UDP
+/// connection when it gets through. A peer `udp_only` names gets UDP punching
+/// at once, since FakeTCP never punches it.
+#[derive(Debug, Default)]
+pub struct UdpFallbackGate {
+    relayed_since: Mutex<HashMap<PeerId, Instant>>,
+}
+
+impl UdpFallbackGate {
+    pub fn admit(
+        &self,
+        now: Instant,
+        my_tcp_nat_type: NatType,
+        candidates: Vec<UdpPunchCandidate>,
+        udp_only: impl Fn(PeerId) -> bool,
+    ) -> Vec<UdpPunchCandidate> {
+        let mut relayed_since = self.relayed_since.lock().unwrap();
+        relayed_since.retain(|peer_id, _| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.peer_id == *peer_id && !candidate.has_direct_connection)
+        });
+        candidates
+            .into_iter()
+            .filter(|candidate| {
+                if candidate.has_direct_connection {
+                    return false;
+                }
+                let since = *relayed_since.entry(candidate.peer_id).or_insert(now);
+                let faketcp_impossible = is_symmetric_tcp_nat(my_tcp_nat_type)
+                    && is_symmetric_tcp_nat(candidate.tcp_nat_type);
+                faketcp_impossible
+                    || udp_only(candidate.peer_id)
+                    || now.duration_since(since) >= UDP_FALLBACK_AFTER
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -92,6 +148,7 @@ mod tests {
         UdpPunchCandidate {
             peer_id,
             udp_nat_type,
+            tcp_nat_type: NatType::FullCone,
             feature_flag: Some(PeerFeatureFlag::default()),
             has_direct_connection: false,
             has_recent_traffic: false,
@@ -197,6 +254,73 @@ mod tests {
             vec![candidate(1, NatType::SymmetricEasyDec)],
         );
         assert!(tasks.is_empty());
+    }
+
+    fn admitted(gate: &UdpFallbackGate, now: Instant, my_tcp: NatType, candidates: Vec<UdpPunchCandidate>) -> Vec<PeerId> {
+        gate.admit(now, my_tcp, candidates, |_| false)
+            .into_iter()
+            .map(|candidate| candidate.peer_id)
+            .collect()
+    }
+
+    #[test]
+    fn udp_waits_for_faketcp_while_a_faketcp_round_can_start() {
+        let gate = UdpFallbackGate::default();
+        let start = Instant::now();
+        let mut symmetric_peer = candidate(2, NatType::PortRestricted);
+        symmetric_peer.tcp_nat_type = NatType::Symmetric;
+        let cone_peer = candidate(3, NatType::PortRestricted);
+        let peers = || vec![symmetric_peer.clone(), cone_peer.clone()];
+
+        assert!(admitted(&gate, start, NatType::FullCone, peers()).is_empty());
+        let almost = start + UDP_FALLBACK_AFTER - Duration::from_secs(1);
+        assert!(admitted(&gate, almost, NatType::FullCone, peers()).is_empty());
+        assert_eq!(admitted(&gate, start + UDP_FALLBACK_AFTER, NatType::FullCone, peers()), [2, 3]);
+    }
+
+    #[test]
+    fn udp_starts_at_once_when_both_tcp_nats_are_symmetric() {
+        let gate = UdpFallbackGate::default();
+        let mut symmetric_peer = candidate(2, NatType::PortRestricted);
+        symmetric_peer.tcp_nat_type = NatType::Symmetric;
+        let cone_peer = candidate(3, NatType::PortRestricted);
+        let unknown_peer = UdpPunchCandidate {
+            tcp_nat_type: NatType::Unknown,
+            ..candidate(4, NatType::PortRestricted)
+        };
+
+        let now = Instant::now();
+        assert_eq!(admitted(&gate, now, NatType::Symmetric, vec![symmetric_peer, cone_peer, unknown_peer]), [2]);
+    }
+
+    #[test]
+    fn a_direct_connection_restarts_the_wait() {
+        let gate = UdpFallbackGate::default();
+        let start = Instant::now();
+        let relayed = candidate(2, NatType::PortRestricted);
+        let direct = UdpPunchCandidate {
+            has_direct_connection: true,
+            ..relayed.clone()
+        };
+
+        assert!(admitted(&gate, start, NatType::FullCone, vec![relayed.clone()]).is_empty());
+        let later = start + UDP_FALLBACK_AFTER;
+        assert!(admitted(&gate, later, NatType::FullCone, vec![direct]).is_empty());
+        assert!(admitted(&gate, later, NatType::FullCone, vec![relayed.clone()]).is_empty());
+        assert_eq!(admitted(&gate, later + UDP_FALLBACK_AFTER, NatType::FullCone, vec![relayed]), [2]);
+    }
+
+    #[test]
+    fn a_udp_only_peer_starts_at_once() {
+        let gate = UdpFallbackGate::default();
+        let peers = vec![candidate(2, NatType::PortRestricted), candidate(3, NatType::PortRestricted)];
+
+        let admitted: Vec<PeerId> = gate
+            .admit(Instant::now(), NatType::FullCone, peers, |peer_id| peer_id == 3)
+            .into_iter()
+            .map(|candidate| candidate.peer_id)
+            .collect();
+        assert_eq!(admitted, [3]);
     }
 
     #[test]

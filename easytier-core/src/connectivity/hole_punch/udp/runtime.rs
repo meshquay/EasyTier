@@ -302,6 +302,11 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
 
     async fn candidates(&self) -> Vec<super::UdpPunchCandidate>;
 
+    /// FakeTCP punching is on, which makes UDP punching its fallback.
+    fn faketcp_hole_punching_enabled(&self) -> bool {
+        false
+    }
+
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
 
     fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool;

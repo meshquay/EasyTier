@@ -818,8 +818,13 @@ where
         .await?
     }
 
-    #[tracing::instrument(ret, level = Level::TRACE, skip(self))]
-    async fn bind_request(self) -> anyhow::Result<BindRequestResponse> {
+    /// The response and the connection it came over. Some NATs drop a TCP
+    /// mapping as soon as its last connection closes, so the mapping is only
+    /// valid while the connection lives.
+    #[tracing::instrument(level = Level::TRACE, skip(self))]
+    async fn held_bind_request(
+        self,
+    ) -> anyhow::Result<(BindRequestResponse, <R as VirtualTcpSocketFactory>::Socket)> {
         let mut stream = self.connect().await?;
         let local_addr = stream.local_addr()?;
         let stun_host = self.stun_server;
@@ -839,7 +844,7 @@ where
             anyhow::bail!("unexpected stun response")
         }
 
-        Ok(BindRequestResponse {
+        let response = BindRequestResponse {
             local_addr,
             stun_server_addr: stun_host,
             recv_from_addr: stun_host,
@@ -850,21 +855,24 @@ where
             real_ip_changed: false,
             real_port_changed: false,
             latency_us: now.elapsed().as_micros() as u32,
-        })
+        };
+        Ok((response, stream))
     }
 }
 
-pub(super) async fn tcp_bind_request<R>(
+/// A TCP binding request whose connection is returned with the response: the
+/// mapping it reports stays valid until the connection is dropped.
+pub(super) async fn held_tcp_bind_request<R>(
     runtime: Arc<R>,
     socket_context: SocketContext,
     stun_server: SocketAddr,
     source_port: u16,
-) -> anyhow::Result<BindRequestResponse>
+) -> anyhow::Result<(BindRequestResponse, <R as VirtualTcpSocketFactory>::Socket)>
 where
     R: StunSocketRuntime,
 {
     TcpStunClient::new(runtime, socket_context, stun_server, source_port)
-        .bind_request()
+        .held_bind_request()
         .await
 }
 
@@ -914,6 +922,10 @@ where
             stun_servers.push(addr);
         }
 
+        // Every probe stays connected until the last one is answered. A NAT
+        // that frees a mapping with its last connection would otherwise give
+        // each probe a new port and look symmetric when it is not.
+        let mut connections = Vec::new();
         let mut responses = Vec::new();
         let mut source_addr = None;
         let mut selected_source_port = (source_port != 0).then_some(source_port);
@@ -924,13 +936,14 @@ where
                 server,
                 selected_source_port.unwrap_or(0),
             )
-            .bind_request()
+            .held_bind_request()
             .await;
-            if let Ok(response) = response {
+            if let Ok((response, connection)) = response {
                 if selected_source_port.is_none() {
                     selected_source_port = Some(response.local_addr.port());
                 }
                 source_addr.get_or_insert(response.local_addr);
+                connections.push(connection);
                 responses.push(response);
                 if responses.len() >= 3 {
                     break;
@@ -938,6 +951,7 @@ where
             }
         }
 
+        drop(connections);
         let source_addr = source_addr.context("no TCP STUN response")?;
         Ok(StunNatTypeDetectResult::new(
             StunTransport::Tcp,
