@@ -193,8 +193,9 @@ where
         &self,
         local: SocketAddr,
         targets: Vec<SocketAddr>,
+        ttl: Option<u8>,
     ) -> anyhow::Result<usize> {
-        self.sockets.spray_tcp_syn(local, targets).await
+        self.sockets.spray_tcp_syn(local, targets, ttl).await
     }
 }
 

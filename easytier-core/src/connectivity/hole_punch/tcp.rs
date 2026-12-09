@@ -68,6 +68,34 @@ pub struct TcpPunchCandidate {
     pub has_recent_traffic: bool,
 }
 
+/// The FakeTCP punch switches of this node, from its flags. All off by
+/// default: without spray and sweep a peer behind a symmetric TCP NAT gets
+/// ordinary FakeTCP rounds only, and UDP punching after the fallback delay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FakeTcpPunchOptions {
+    /// Initiator: spray SYNs toward a peer behind a symmetric TCP NAT and ask
+    /// it to sweep (`faketcp_spray`).
+    pub spray: bool,
+    /// Responder: honour a sweep request by dialing from many fresh local
+    /// ports (`faketcp_sweep`).
+    pub sweep: bool,
+    /// Hop limit of the sprayed SYNs (`faketcp_spray_ttl`, 1-255); `None`
+    /// keeps the OS default.
+    pub spray_ttl: Option<u8>,
+}
+
+impl FakeTcpPunchOptions {
+    pub fn from_flags(flags: &crate::proto::common::Flags) -> Self {
+        Self {
+            spray: flags.faketcp_spray,
+            sweep: flags.faketcp_sweep,
+            spray_ttl: u8::try_from(flags.faketcp_spray_ttl)
+                .ok()
+                .filter(|ttl| *ttl != 0),
+        }
+    }
+}
+
 /// Narrow peer-graph view required by the TCP hole-punch engine.
 ///
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
@@ -81,6 +109,10 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
 
     fn faketcp_hole_punching_enabled(&self) -> bool {
         false
+    }
+
+    fn faketcp_punch_options(&self) -> FakeTcpPunchOptions {
+        FakeTcpPunchOptions::default()
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
@@ -372,38 +404,6 @@ where
 }
 
 // TCP supports simultaneous connect, so both peers may dial from the mapped port.
-pub async fn try_connect_to_remote<H, AcceptedSocket>(
-    host: Arc<H>,
-    transport_sink: Arc<
-        dyn TcpHolePunchTransportSink<
-                ConnectedSocket = <H as VirtualTcpSocketFactory>::Socket,
-                AcceptedSocket = AcceptedSocket,
-            >,
-    >,
-    remote_mapped_addr: SocketAddr,
-    local_port: u16,
-    context: SocketContext,
-    admission: TcpHolePunchAdmission,
-    max_attempts: u32,
-) -> anyhow::Result<()>
-where
-    H: VirtualTcpSocketFactory,
-    AcceptedSocket: 'static,
-{
-    try_connect_with_mode(
-        host,
-        transport_sink,
-        remote_mapped_addr,
-        local_port,
-        context,
-        admission,
-        max_attempts,
-        DIAL_WINDOW,
-        PunchMode::Tcp,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn try_connect_with_mode<H, AcceptedSocket>(
     host: Arc<H>,
@@ -650,20 +650,6 @@ where
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("FakeTCP sweep found no open port")))
 }
 
-pub async fn accept_connections<L, ConnectedSocket>(
-    listener: Arc<L>,
-    transport_sink: Arc<
-        dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
-    >,
-    dst_peer_id: PeerId,
-) -> anyhow::Result<()>
-where
-    L: VirtualTcpListener,
-    ConnectedSocket: 'static,
-{
-    accept_with_mode(listener, transport_sink, dst_peer_id, PunchMode::Tcp).await
-}
-
 async fn accept_with_mode<L, ConnectedSocket>(
     listener: Arc<L>,
     transport_sink: Arc<
@@ -878,6 +864,9 @@ where
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
     faketcp_enabled: bool,
+    /// Whether a sweep request is honoured (`faketcp_sweep`). Off: the round
+    /// runs as an ordinary FakeTCP round from the one mapped port.
+    faketcp_sweep: AtomicBool,
     active_rounds: Arc<DashMap<RoundToken, ActiveRound>>,
     backoff: Arc<PunchBackoff>,
 }
@@ -902,6 +891,7 @@ where
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
             faketcp_enabled,
+            faketcp_sweep: AtomicBool::new(false),
             active_rounds: Arc::new(DashMap::new()),
             backoff: Arc::default(),
         })
@@ -919,6 +909,10 @@ where
         reaper.replace(AbortOnDropHandle::new(tokio::spawn(
             reap_joinset_background(Arc::downgrade(&self.tasks), "tcp hole punch"),
         )));
+    }
+
+    fn set_faketcp_sweep(&self, enabled: bool) {
+        self.faketcp_sweep.store(enabled, Ordering::Relaxed);
     }
 
     fn begin_stop(&self) {
@@ -1011,7 +1005,14 @@ where
             self.host.supports_faketcp_hole_punch(),
             input.faketcp_version,
         );
-        let sweep = mode == PunchMode::FakeTcp && input.sweep == Some(true);
+        let sweep_requested = mode == PunchMode::FakeTcp && input.sweep == Some(true);
+        let sweep = sweep_requested && self.faketcp_sweep.load(Ordering::Relaxed);
+        if sweep_requested && !sweep {
+            tracing::info!(
+                ?from_peer_id,
+                "FakeTCP sweep request declined (faketcp_sweep is off); running an ordinary round"
+            );
+        }
 
         let local_port = select_local_port(
             self.host.as_ref(),
@@ -1142,7 +1143,10 @@ enum RoundOutcome {
     Skipped,
     Connected,
     /// The peer's next round waits at least `floor`.
-    Failed { err: anyhow::Error, floor: Duration },
+    Failed {
+        err: anyhow::Error,
+        floor: Duration,
+    },
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -1252,7 +1256,9 @@ where
             .is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
         (
             offered_mode,
-            offered_mode == PunchMode::FakeTcp && peer_symmetric,
+            offered_mode == PunchMode::FakeTcp
+                && peer_symmetric
+                && self.peer_source.faketcp_punch_options().spray,
         )
     }
 
@@ -1480,6 +1486,7 @@ where
             .spray_tcp_syn(
                 bind_addr,
                 spray_targets(remote_mapped_addr.ip(), SPRAY_PORTS),
+                self.peer_source.faketcp_punch_options().spray_ttl,
             )
             .await
             .context("FakeTCP spray failed")?;
@@ -1667,6 +1674,7 @@ where
             transport_sink.clone(),
             peer_source.faketcp_hole_punching_enabled(),
         );
+        server.set_faketcp_sweep(peer_source.faketcp_punch_options().sweep);
         let data = Arc::new(TcpHolePunchConnectorData {
             host,
             stun,
@@ -2008,6 +2016,7 @@ mod tests {
         passive_listener: Option<TestAcceptSender>,
         next_port: AtomicUsize,
         events: Events,
+        spray_ttls: std::sync::Mutex<Vec<Option<u8>>>,
     }
 
     impl TestHost {
@@ -2025,6 +2034,7 @@ mod tests {
                 passive_listener: None,
                 next_port: AtomicUsize::new(21000),
                 events,
+                spray_ttls: Default::default(),
             }
         }
     }
@@ -2089,7 +2099,9 @@ mod tests {
             &self,
             local: SocketAddr,
             targets: Vec<SocketAddr>,
+            ttl: Option<u8>,
         ) -> anyhow::Result<usize> {
+            self.spray_ttls.lock().unwrap().push(ttl);
             let sent = targets.len();
             self.events
                 .lock()
@@ -2200,6 +2212,8 @@ mod tests {
 
     struct TestPeers {
         enabled: bool,
+        /// The imported spray tests run with spray on; the defaults are off.
+        punch: FakeTcpPunchOptions,
         events: Events,
         supported_version: Option<u32>,
         responder: Option<Arc<TcpHolePunchServer<TestHost>>>,
@@ -2219,6 +2233,9 @@ mod tests {
         }
         fn faketcp_hole_punching_enabled(&self) -> bool {
             self.enabled
+        }
+        fn faketcp_punch_options(&self) -> FakeTcpPunchOptions {
+            self.punch
         }
         fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
             Arc::new(ExternalTaskSignal::new())
@@ -2287,6 +2304,12 @@ mod tests {
         }
     }
 
+    const SPRAY_ON: FakeTcpPunchOptions = FakeTcpPunchOptions {
+        spray: true,
+        sweep: true,
+        spray_ttl: Some(9),
+    };
+
     fn test_connector(
         host: TestHost,
         enabled: bool,
@@ -2302,6 +2325,7 @@ mod tests {
                 .with_netns(Some(crate::socket::NetNamespace::new("test-ns"))),
             peer_source: Arc::new(TestPeers {
                 enabled,
+                punch: SPRAY_ON,
                 events: events.clone(),
                 supported_version,
                 responder: None,
@@ -2448,6 +2472,7 @@ mod tests {
         let mut data = test_connector(initiator_host, true, Some(1), false);
         data.peer_source = Arc::new(TestPeers {
             enabled: true,
+            punch: SPRAY_ON,
             events: initiator_events.clone(),
             supported_version: Some(1),
             responder: Some(server.clone()),
@@ -2982,6 +3007,7 @@ mod tests {
             }),
             true,
         );
+        server.set_faketcp_sweep(true);
         server.stopping.store(false, Ordering::Release);
         server
     }
@@ -3085,6 +3111,7 @@ mod tests {
                 test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
             data.peer_source = Arc::new(TestPeers {
                 enabled: true,
+                punch: SPRAY_ON,
                 events: events.clone(),
                 supported_version: Some(1),
                 responder: None,
@@ -3132,6 +3159,98 @@ mod tests {
                     if url.as_str() == "faketcp://0.0.0.0:21000"))
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn faketcp_spray_off_runs_an_ordinary_round_against_a_symmetric_peer() {
+        let events = Events::default();
+        let mut data = test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
+        data.peer_source = Arc::new(TestPeers {
+            enabled: true,
+            punch: FakeTcpPunchOptions::default(),
+            events: events.clone(),
+            supported_version: Some(1),
+            responder: None,
+            peer_nat_type: NatType::Symmetric,
+        });
+        data.do_punch_as_initiator(2).await.unwrap();
+
+        assert!(data.host.spray_ttls.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        let request = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Exchange(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request.faketcp_version, Some(1));
+        assert_eq!(request.sweep, None);
+        assert!(!events.iter().any(|event| matches!(event, Event::Spray(..))));
+    }
+
+    #[tokio::test]
+    async fn faketcp_spray_passes_the_configured_ttl_to_the_host() {
+        let events = Events::default();
+        let mut data = test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
+        data.peer_source = Arc::new(TestPeers {
+            enabled: true,
+            punch: SPRAY_ON,
+            events: events.clone(),
+            supported_version: Some(1),
+            responder: None,
+            peer_nat_type: NatType::Symmetric,
+        });
+        data.do_punch_as_initiator(2).await.unwrap();
+        assert_eq!(*data.host.spray_ttls.lock().unwrap(), [Some(9)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn faketcp_sweep_off_answers_a_sweep_request_with_an_ordinary_round() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_fake_connects = 3;
+        let server = test_server(host);
+        server.set_faketcp_sweep(false);
+        run_sweep_round(&server).await;
+
+        let events = events.lock().unwrap();
+        // A sweep would dial each retry from a fresh port; the ordinary round
+        // keeps dialing from its one mapped port.
+        let ports = sweep_dial_ports(&events);
+        assert_eq!(ports.len(), 4, "{ports:?}");
+        assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
+    }
+
+    #[test]
+    fn faketcp_punch_options_come_from_the_flags_and_default_off() {
+        let defaults = crate::proto::common::Flags::defaults();
+        assert_eq!(
+            FakeTcpPunchOptions::from_flags(&defaults),
+            FakeTcpPunchOptions::default()
+        );
+        for (ttl, expected) in [
+            (0, None),
+            (1, Some(1)),
+            (64, Some(64)),
+            (255, Some(255)),
+            (256, None),
+        ] {
+            let flags = crate::proto::common::Flags {
+                faketcp_spray: true,
+                faketcp_sweep: true,
+                faketcp_spray_ttl: ttl,
+                ..defaults.clone()
+            };
+            assert_eq!(
+                FakeTcpPunchOptions::from_flags(&flags),
+                FakeTcpPunchOptions {
+                    spray: true,
+                    sweep: true,
+                    spray_ttl: expected,
+                }
+            );
         }
     }
 
@@ -3214,6 +3333,7 @@ mod tests {
             let mut data = test_connector(host, true, Some(1), false);
             data.peer_source = Arc::new(TestPeers {
                 enabled: true,
+                punch: SPRAY_ON,
                 events: events.clone(),
                 supported_version: Some(1),
                 responder: None,
@@ -3277,6 +3397,7 @@ mod tests {
         let mut data = test_connector(host, true, Some(1), false);
         data.peer_source = Arc::new(TestPeers {
             enabled: true,
+            punch: SPRAY_ON,
             events: events.clone(),
             supported_version: Some(1),
             responder: None,

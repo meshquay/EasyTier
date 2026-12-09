@@ -95,19 +95,15 @@ impl VirtualTcpSocketFactory for NativeHostRuntime {
             .map_err(anyhow::Error::from)
     }
 
-    /// `EASYTIER_FAKETCP_PUNCH_SPRAY_TTL` caps the SYNs' hop count, so they pass every NAT in
-    /// front of this host and expire before they reach the peer's network.
+    /// `ttl` comes from the `faketcp_spray_ttl` flag; nothing reads the environment.
     async fn spray_tcp_syn(
         &self,
         local: SocketAddr,
         targets: Vec<SocketAddr>,
+        ttl: Option<u8>,
     ) -> anyhow::Result<usize> {
-        let ttl = std::env::var("EASYTIER_FAKETCP_PUNCH_SPRAY_TTL")
-            .ok()
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|ttl| (1..=255).contains(ttl));
         Ok(tokio::task::spawn_blocking(move || {
-            crate::socket::tcp::spray_syn(local, &targets, ttl)
+            crate::socket::tcp::spray_syn(local, &targets, ttl.map(u32::from))
         })
         .await??)
     }

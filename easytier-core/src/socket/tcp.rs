@@ -221,11 +221,14 @@ pub trait VirtualTcpSocketFactory: Send + Sync + 'static {
 
     /// Sends one SYN from `local` to each target and keeps no connection, so a port-restricted
     /// NAT in front of this host admits a later inbound SYN from any of those addresses.
-    /// Returns how many SYNs left.
+    /// `ttl` caps the SYNs' hop count (the `faketcp_spray_ttl` flag), so they can pass every
+    /// NAT in front of this host and expire before they reach the peer's network; `None`
+    /// keeps the OS default. Returns how many SYNs left.
     async fn spray_tcp_syn(
         &self,
         _local: SocketAddr,
         _targets: Vec<SocketAddr>,
+        _ttl: Option<u8>,
     ) -> anyhow::Result<usize> {
         anyhow::bail!("TCP SYN spray is not supported by this host")
     }
