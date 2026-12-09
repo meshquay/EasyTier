@@ -207,8 +207,8 @@ core_clap:
     en: "hop limit of the sprayed FakeTCP SYNs, 1-255; 0 keeps the OS default (default: 0)"
     zh-CN: "FakeTCP 散发 SYN 的跳数上限，1-255；0 表示使用系统默认值（默认 0）"
   faketcp_tx_copies:
-    en: "copies (1-8) of every datagram sent over a punched FakeTCP connection (default: 2)"
-    zh-CN: "打洞建立的 FakeTCP 连接上每个数据报发送的份数，1-8（默认 2）"
+    en: "copies (1-8) of every datagram sent over a punched FakeTCP connection (default: 1)"
+    zh-CN: "打洞建立的 FakeTCP 连接上每个数据报发送的份数，1-8（默认 1）"
   faketcp_tx_spacing_ms:
     en: "gap between those copies in milliseconds, at most 20 (default: 2)"
     zh-CN: "上述副本之间的间隔毫秒数，最多 20（默认 2）"

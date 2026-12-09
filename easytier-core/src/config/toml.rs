@@ -1433,6 +1433,29 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn faketcp_tuning_defaults_send_one_copy_with_extras_off() {
+        let defaults = Flags::defaults();
+        assert_eq!(defaults.faketcp_tx_copies, 1);
+        assert_eq!(defaults.faketcp_tx_spacing_ms, 2);
+        assert!(!defaults.faketcp_fec);
+        assert!(!defaults.faketcp_pacer);
+        assert!(!defaults.faketcp_spray);
+        assert!(!defaults.faketcp_sweep);
+        assert_eq!(defaults.faketcp_spray_ttl, 0);
+
+        let empty = TomlConfigLoader::new_from_str("").unwrap();
+        assert_eq!(empty.get_flags().faketcp_tx_copies, 1);
+        let uplink = TomlConfigLoader::new_from_str("[flags]\nfaketcp_tx_copies = 2").unwrap();
+        assert_eq!(uplink.get_flags().faketcp_tx_copies, 2);
+        assert_eq!(uplink.get_flags().faketcp_tx_spacing_ms, 2);
+        #[cfg(feature = "config-write")]
+        {
+            let restored = TomlConfigLoader::new_from_str(&uplink.dump()).unwrap();
+            assert_eq!(restored.get_flags().faketcp_tx_copies, 2);
+        }
+    }
+
+    #[test]
     fn socket_mark_config_file_roundtrip_none_some_and_zero() {
         // Omitting the flag leaves socket_mark unset (None) -> SO_MARK untouched.
         let cfg = TomlConfigLoader::new_from_str(

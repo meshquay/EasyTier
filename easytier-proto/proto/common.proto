@@ -112,7 +112,9 @@ message Flags {
   // Hop limit of the sprayed SYNs; 0 keeps the OS default.
   uint32 faketcp_spray_ttl = 53 [(easytier.flag) = { default: "0" }];
   // Copies of every datagram sent over a punched FakeTCP connection (1-8).
-  uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "2" }];
+  // One by default: the gateway sends the video downstream and must not
+  // double it; the client sets 2 for its uplink.
+  uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "1" }];
   // Gap between those copies in milliseconds (at most 20).
   uint32 faketcp_tx_spacing_ms = 55 [(easytier.flag) = { default: "2" }];
 }

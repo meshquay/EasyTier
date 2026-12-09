@@ -574,15 +574,32 @@ mod tests {
         assert!(!flags.faketcp_spray);
         assert!(!flags.faketcp_sweep);
         assert_eq!(flags.faketcp_spray_ttl, 0);
+        // One copy unless the host asks for more: the gateway sends the video
+        // downstream with the default, the client passes 2 for its uplink.
         assert_eq!(
             FakeTcpSettings::from_flags(&flags),
             FakeTcpSettings {
                 fec: false,
                 pacer: false,
-                tx_copies: 2,
+                tx_copies: 1,
                 tx_spacing: std::time::Duration::from_millis(2),
             }
         );
+    }
+
+    #[test]
+    fn faketcp_uplink_copies_come_from_the_flag() {
+        let config = TomlConfigLoader::new_from_str(
+            "[flags]
+             enable_faketcp_hole_punching = true
+             faketcp_tx_copies = 2
+",
+        )
+        .unwrap();
+        let settings = FakeTcpSettings::from_flags(&config.get_flags());
+        assert_eq!(settings.tx_copies, 2);
+        assert_eq!(settings.tx_spacing, std::time::Duration::from_millis(2));
+        assert!(!settings.fec && !settings.pacer);
     }
 
     #[test]
