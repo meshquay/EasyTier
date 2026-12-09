@@ -63,6 +63,12 @@ pub struct BaseController {
     pub from_peer_id: Option<u32>,
     /// On the server side, the peer the request was addressed to.
     pub to_peer_id: Option<u32>,
+    /// On the server side, the peer the transport proved sent the request:
+    /// the secure-mode link peer, or the peer whose end-to-end relay session
+    /// decrypted it. `None` when nothing proved it (a relayed plaintext
+    /// packet, a non-secure network, a local caller). Unlike
+    /// `from_peer_id`, the sender cannot choose it.
+    pub authenticated_peer_id: Option<u32>,
 }
 
 impl BaseController {
@@ -77,6 +83,15 @@ impl BaseController {
 
     pub fn destination_peer_id(&self) -> Option<u32> {
         self.to_peer_id
+    }
+
+    pub fn set_authenticated_peer_id(&mut self, peer_id: Option<u32>) {
+        self.authenticated_peer_id = peer_id;
+    }
+
+    /// The transport-authenticated sender, if any (see the field).
+    pub fn authenticated_peer_id(&self) -> Option<u32> {
+        self.authenticated_peer_id
     }
 }
 
@@ -146,6 +161,7 @@ impl Default for BaseController {
             tunnel_info: None,
             from_peer_id: None,
             to_peer_id: None,
+            authenticated_peer_id: None,
         }
     }
 }

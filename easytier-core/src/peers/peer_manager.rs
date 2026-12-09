@@ -3393,6 +3393,18 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
+        if is_spoofed_own_packet(self.my_peer_id, from_peer_id, ingress) {
+            // Giga (ft3d): forwarding it would seal it with this node's own
+            // link session, and the next hop would take it as sent by this
+            // node (see `transport_authenticated_sender`).
+            tracing::debug!(
+                ?to_peer_id,
+                packet_type,
+                ingress_connection = ?ingress.peer_connection(),
+                "drop a packet from a peer link that names this node as its sender"
+            );
+            return;
+        }
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3495,12 +3507,12 @@ impl PeerPacketRouter {
             }
         } else {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, ingress).await;
             }
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
         let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
@@ -3512,6 +3524,7 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
+        let mut relay_session_decrypted = false;
         if !self.secure_mode_enabled {
             if let Err(e) = self.encryptor.decrypt(&mut ret) {
                 tracing::error!(?e, "decrypt failed");
@@ -3519,7 +3532,7 @@ impl PeerPacketRouter {
             }
         } else if is_encrypted {
             match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
-                Ok(true) => {}
+                Ok(true) => relay_session_decrypted = true,
                 Ok(false) => {
                     tracing::error!("secure session not found");
                     return;
@@ -3558,9 +3571,59 @@ impl PeerPacketRouter {
             return;
         }
 
+        // Giga (ft3d): record whom the transport proved sent this packet, for
+        // checks that must not trust the sender-written RPC caller id.
+        ret.authenticated_sender = transport_authenticated_sender(
+            self.secure_mode_enabled,
+            ingress,
+            from_peer_id,
+            relay_session_decrypted,
+        );
+
         tracing::trace!(?ret, "try_process_packet_from_peer");
         let pipelines = self.peer_packet_process_pipeline.load_full();
         process_peer_packet(&pipelines, ret).await;
+    }
+}
+
+/// Giga (ft3d): a packet that arrives over a peer link but names this node as
+/// its sender is spoofed or looped; it is never forwarded or delivered.
+fn is_spoofed_own_packet(
+    my_peer_id: PeerId,
+    from_peer_id: PeerId,
+    ingress: PeerPacketIngress,
+) -> bool {
+    from_peer_id == my_peer_id && ingress.peer_connection().is_some()
+}
+
+/// Giga (ft3d): the peer that the secure-mode transport proved sent a packet
+/// delivered to this node, or `None`.
+///
+/// - The end-to-end relay session for header id `from_peer_id` decrypted it
+///   (`RelayPeerMap::decrypt_if_needed`; the session's static key was checked
+///   against the route info of that id): that id.
+/// - It came over a direct link and its header names the link's peer: the
+///   link's Noise session decrypts exactly those packets
+///   (`PeerSessionTunnelFilter::after_received`), and the link peer id was
+///   fixed by the handshake: that peer.
+/// - Anything else (a relayed plaintext packet, whatever its header says; a
+///   locally injected packet; any packet in a network without secure mode,
+///   where only the shared network key exists): `None`.
+fn transport_authenticated_sender(
+    secure_mode_enabled: bool,
+    ingress: PeerPacketIngress,
+    from_peer_id: PeerId,
+    relay_session_decrypted: bool,
+) -> Option<PeerId> {
+    if !secure_mode_enabled {
+        return None;
+    }
+    if relay_session_decrypted {
+        return Some(from_peer_id);
+    }
+    match ingress.peer_connection() {
+        Some((link_peer_id, _)) if link_peer_id == from_peer_id => Some(link_peer_id),
+        _ => None,
     }
 }
 
