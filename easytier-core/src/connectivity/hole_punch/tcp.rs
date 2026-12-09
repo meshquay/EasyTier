@@ -3893,6 +3893,65 @@ mod tests {
         drain_rounds(&server).await;
     }
 
+    /// Giga (ft3d-on-b3): the FakeTCP bit comes from the caller's real route
+    /// info. Peer B runs with default flags, so its route info (which A has)
+    /// lacks `supports_faketcp_punch`, as a 2.6.3 node's does. A request that
+    /// arrives authenticated as B and names B, as one a 2.6.3 B launders for
+    /// a member, gets a plain TCP round from a responder backed by A.
+    #[tokio::test]
+    async fn responder_reads_the_faketcp_bit_from_the_callers_route_info() {
+        use crate::peers::{
+            PeerConnectionOrigin,
+            peer_manager::direct_tcp_entitlement_tests::{connect, start_admin, wait_until},
+        };
+
+        let a = start_admin(65).await;
+        let b = start_admin(66).await;
+        let (linked, _) = connect(
+            &a,
+            PeerConnectionOrigin::Manual,
+            &b,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        linked.unwrap();
+        let b_id = b.my_peer_id();
+        wait_until("A to have B's route info", || {
+            let a = a.clone();
+            async move { a.get_route().get_peer_info(b_id).await.is_some() }
+        })
+        .await;
+        assert!(a.check_hole_punch_entitlement(b_id).await);
+        assert!(!a.peer_advertises_faketcp_punch(b_id).await);
+
+        let events = Events::default();
+        let peer_source: Weak<crate::peers::peer_manager::PeerManagerCore> = Arc::downgrade(&a);
+        let server = TcpHolePunchServer::new(
+            Arc::new(TestHost::new(true, events.clone())),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+            peer_source,
+        );
+        server.stopping.store(false, Ordering::Release);
+        let response = server
+            .exchange_mapped_addr(named_by(b_id, Some(b_id)), faketcp_request())
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(0));
+        assert!(response.round_token.is_none());
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 1);
+        server.stop().await;
+        for core in [a, b] {
+            core.clear_resources().await;
+        }
+    }
+
     /// FakeTCP port, S2: with FakeTCP, spray and sweep on and the peer behind
     /// a symmetric NAT (the round that sprays 256 SYNs), the initiator never
     /// coordinates with an unentitled peer: not a single round, not extra
