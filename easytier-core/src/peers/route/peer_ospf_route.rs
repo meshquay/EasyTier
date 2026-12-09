@@ -6763,7 +6763,8 @@ mod tests {
             test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
         let service: &PeerRouteServiceImpl = &route.service_impl;
         let my_peer_id = service.my_peer_id;
-        install_conn_row(service, my_peer_id, [2]);
+        // The node's own infos, as it publishes them (connected to peer 2).
+        assert!(service.update_my_infos().await);
         let own_before = service
             .synced_route_info
             .get_connected_peers::<BTreeSet<_>>(my_peer_id)
