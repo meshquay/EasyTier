@@ -36,9 +36,62 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
-// TODO(WP3b): FakeTCP preference over UDP. The default connection is
-// re-picked every 5 s by the lowest measured latency, and loss is ignored, so
-// a punched FakeTCP link and a UDP link to the same peer win by RTT alone.
+/// Giga: a punched FakeTCP link that carries data goes ahead of a UDP link to
+/// the same peer while its RTT is at most this much above the UDP link's.
+const FAKETCP_PREFERENCE_MARGIN_US: u64 = 20_000;
+
+/// What the default-connection choice needs to know about one open connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnRank {
+    key: (u8, u64),
+    /// A punched FakeTCP link that answered a ping (`carries_data`).
+    faketcp_carrying_data: bool,
+    udp: bool,
+}
+
+impl ConnRank {
+    fn of(conn: &PeerConn) -> Self {
+        let faketcp = conn.is_faketcp_hole_punched();
+        Self {
+            key: conn_selection_key(conn),
+            faketcp_carrying_data: faketcp && conn.carries_data(),
+            udp: conn.is_udp(),
+        }
+    }
+
+    fn latency_us(&self) -> u64 {
+        self.key.1
+    }
+}
+
+/// Picks the default connection among open ones: the lowest selection key,
+/// except that a punched FakeTCP link carrying data goes ahead of a UDP link
+/// when its RTT is within `FAKETCP_PREFERENCE_MARGIN_US` of the UDP link's.
+/// The UDP link stays open as a warm standby and wins again once the FakeTCP
+/// link closes or falls behind by more than the margin. Loss is not measured
+/// here: a link that stops answering pings is closed by its pinger.
+fn pick_default_conn(ranks: &[ConnRank]) -> Option<usize> {
+    let best = (0..ranks.len()).min_by_key(|&index| ranks[index].key)?;
+    // A FakeTCP link carrying data has a measured RTT, so whenever there is
+    // one, a UDP link that comes out best has a measured RTT as well.
+    if !ranks[best].udp {
+        return Some(best);
+    }
+    let udp_latency = ranks[best].latency_us();
+    let faketcp = (0..ranks.len())
+        .filter(|&index| ranks[index].faketcp_carrying_data)
+        .min_by_key(|&index| ranks[index].key);
+    match faketcp {
+        Some(index)
+            if ranks[index].latency_us()
+                <= udp_latency.saturating_add(FAKETCP_PREFERENCE_MARGIN_US) =>
+        {
+            Some(index)
+        }
+        _ => Some(best),
+    }
+}
+
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
@@ -256,12 +309,14 @@ impl Peer {
 
         // Unmeasured paths are usable for startup/recovery, but cannot outrank a
         // measured path merely because their RTT is still zero.
-        let selected = self
+        let open: Vec<ArcPeerConn> = self
             .conns
             .iter()
             .filter(|conn| !conn.is_closed())
-            .min_by_key(|conn| conn_selection_key(conn.value()))
-            .map(|conn| conn.value().clone());
+            .map(|conn| conn.value().clone())
+            .collect();
+        let ranks: Vec<ConnRank> = open.iter().map(|conn| ConnRank::of(conn)).collect();
+        let selected = pick_default_conn(&ranks).map(|index| open[index].clone());
 
         if let Some(conn) = selected.as_ref() {
             self.default_conn.store(Some(conn.clone()));
@@ -452,7 +507,8 @@ mod tests {
             PeerConnectionOrigin, conn::peer_session::PeerSessionStore, create_packet_recv_chan,
             recv_packet_envelope_from_chan, test_support::NoopPeerContext,
         },
-        tunnel::ring::create_ring_tunnel_pair,
+        proto::common::TunnelInfo,
+        tunnel::{Tunnel as _, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper},
     };
 
     fn flow(port: u16) -> FlowKey {
@@ -621,6 +677,153 @@ mod tests {
             hole_punched.record_latency_for_test(1_000);
             assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
         }
+    }
+
+    /// A connection as the choice sees it: RTT in ms (0 = not measured yet).
+    fn rank(kind: &str, latency_ms: u64) -> ConnRank {
+        let latency_us = latency_ms * 1_000;
+        ConnRank {
+            key: (if latency_us > 0 { 0 } else { 2 }, latency_us),
+            faketcp_carrying_data: kind == "faketcp" && latency_us > 0,
+            udp: kind == "udp",
+        }
+    }
+
+    #[test]
+    fn faketcp_goes_ahead_of_udp_within_twenty_ms() {
+        for (faketcp_ms, expected) in [(5, 1), (10, 1), (29, 1), (30, 1), (31, 0), (80, 0)] {
+            assert_eq!(
+                pick_default_conn(&[rank("udp", 10), rank("faketcp", faketcp_ms)]),
+                Some(expected),
+                "FakeTCP at {faketcp_ms} ms"
+            );
+        }
+        // Several UDP links: the margin counts from the fastest.
+        assert_eq!(
+            pick_default_conn(&[rank("udp", 40), rank("faketcp", 38), rank("udp", 20)]),
+            Some(1)
+        );
+        assert_eq!(
+            pick_default_conn(&[rank("udp", 40), rank("faketcp", 45), rank("udp", 20)]),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn udp_stays_in_front_until_faketcp_carries_data() {
+        // A FakeTCP link that has not answered a ping yet, or that closed and
+        // left the open set, leaves the UDP link in front.
+        assert_eq!(
+            pick_default_conn(&[rank("udp", 10), rank("faketcp", 0)]),
+            Some(0)
+        );
+        assert_eq!(pick_default_conn(&[rank("udp", 10)]), Some(0));
+        assert_eq!(pick_default_conn(&[rank("faketcp", 0)]), Some(0));
+        assert_eq!(pick_default_conn(&[]), None);
+    }
+
+    #[test]
+    fn faketcp_preference_applies_only_against_udp() {
+        // Against a non-UDP link the lowest RTT still wins.
+        assert_eq!(
+            pick_default_conn(&[rank("tcp", 10), rank("faketcp", 25)]),
+            Some(0)
+        );
+        assert_eq!(
+            pick_default_conn(&[rank("tcp", 10), rank("udp", 12), rank("faketcp", 25)]),
+            Some(0)
+        );
+        assert_eq!(
+            pick_default_conn(&[rank("tcp", 30), rank("faketcp", 25)]),
+            Some(1)
+        );
+    }
+
+    fn typed_conn(origin: PeerConnectionOrigin, tunnel_type: &str) -> PeerConn {
+        let (tunnel, _remote) = create_ring_tunnel_pair();
+        let (stream, sink) = tunnel.split();
+        let tunnel = Box::new(TunnelWrapper::new(
+            stream,
+            sink,
+            Some(TunnelInfo {
+                tunnel_type: tunnel_type.to_owned(),
+                ..Default::default()
+            }),
+        ));
+        PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            tunnel,
+            None,
+            Arc::new(PeerSessionStore::new()),
+            origin,
+        )
+    }
+
+    #[tokio::test]
+    async fn only_a_punched_faketcp_link_counts_as_faketcp() {
+        let punched = typed_conn(PeerConnectionOrigin::TcpHolePunch, "faketcp_windivert");
+        assert!(punched.is_faketcp_hole_punched() && !punched.is_udp());
+        let tcp_punch = typed_conn(PeerConnectionOrigin::TcpHolePunch, "tcp");
+        assert!(!tcp_punch.is_faketcp_hole_punched() && !tcp_punch.is_udp());
+        let listener = typed_conn(PeerConnectionOrigin::Manual, "faketcp_windivert");
+        assert!(!listener.is_faketcp_hole_punched());
+        for origin in [
+            PeerConnectionOrigin::UdpHolePunch,
+            PeerConnectionOrigin::Direct,
+        ] {
+            let udp = typed_conn(origin, "udp");
+            assert!(udp.is_udp() && !udp.is_faketcp_hole_punched());
+        }
+    }
+
+    #[tokio::test]
+    async fn default_conn_prefers_confirmed_faketcp_and_keeps_udp_as_standby() {
+        let peer = new_peer();
+        let udp = typed_conn(PeerConnectionOrigin::UdpHolePunch, "udp");
+        udp.record_latency_for_test(10_000);
+        let faketcp = typed_conn(PeerConnectionOrigin::TcpHolePunch, "faketcp_windivert");
+        let (udp_id, faketcp_id) = (udp.get_conn_id(), faketcp.get_conn_id());
+        peer.conns.insert(udp_id, Arc::new(udp));
+        peer.conns.insert(faketcp_id, Arc::new(faketcp));
+        let reselect = |peer: &Peer| {
+            // What the 5 s timer does before the next send.
+            peer.default_conn.store(None);
+            peer.select_conn().unwrap().get_conn_id()
+        };
+
+        // The FakeTCP link has not answered a ping: UDP carries the data.
+        assert_eq!(reselect(&peer), udp_id);
+
+        // It answers at 25 ms, within 20 ms of UDP's 10 ms: it goes first and
+        // the UDP link stays open.
+        peer.conns
+            .get(&faketcp_id)
+            .unwrap()
+            .record_latency_for_test(25_000);
+        assert_eq!(reselect(&peer), faketcp_id);
+        assert!(peer.conns.contains_key(&udp_id));
+        assert!(peer.has_conn_beyond_udp_punch());
+
+        // Its RTT climbs past the margin: UDP is back in front.
+        for _ in 0..15 {
+            peer.conns
+                .get(&faketcp_id)
+                .unwrap()
+                .record_latency_for_test(100_000);
+        }
+        assert_eq!(reselect(&peer), udp_id);
+
+        // It recovers, then closes (the close listener drops it): UDP again.
+        for _ in 0..15 {
+            peer.conns
+                .get(&faketcp_id)
+                .unwrap()
+                .record_latency_for_test(12_000);
+        }
+        assert_eq!(reselect(&peer), faketcp_id);
+        peer.conns.remove(&faketcp_id);
+        assert_eq!(reselect(&peer), udp_id);
     }
 
     fn distinct_flow(peer: &Peer, existing: FlowKey) -> FlowKey {
