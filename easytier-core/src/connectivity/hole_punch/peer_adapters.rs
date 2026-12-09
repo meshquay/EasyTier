@@ -70,8 +70,12 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
             .collect()
     }
 
+    /// The local half of the UDP fallback gate, the same test as the
+    /// `supports_faketcp_punch` bit this node advertises: FakeTCP rounds run
+    /// only while TCP hole punching runs.
     fn faketcp_hole_punching_enabled(&self) -> bool {
         PeerManagerCore::faketcp_hole_punching_enabled(self)
+            && !PeerManagerCore::tcp_hole_punching_disabled(self)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
