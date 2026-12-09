@@ -418,12 +418,6 @@ impl easytier_core::socket::SocketListener for FakeTcpSocketListener {
 }
 
 fn get_local_ip_for_destination(destination: IpAddr) -> Option<IpAddr> {
-    // A VPN or proxy TUN owning the default route would otherwise become the
-    // capture interface; the OS socket of this flow is pinned to the uplink.
-    #[cfg(target_os = "macos")]
-    if let Some(source) = crate::arch::macos::uplink_source_towards(destination) {
-        return Some(source);
-    }
     // 使用一个不可路由的、私有的、或回环地址创建一个临时的 socket，让内核自动选择源接口。
     // 对于 IPv4，使用 0.0.0.0; 对于 IPv6，使用 ::
     let bind_addr = if destination.is_ipv4() {

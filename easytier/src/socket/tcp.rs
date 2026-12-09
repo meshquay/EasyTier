@@ -264,24 +264,9 @@ pub(crate) async fn create_tcp_socket(
     remote_addr: SocketAddr,
     bind_options: &TcpBindOptions,
 ) -> Result<TcpSocket, TunnelError> {
-    let socket = if must_bind_before_connect(bind_options) {
-        bind_tcp_socket(remote_addr, bind_options).await?
-    } else {
-        new_tcp_socket(remote_addr, bind_options).await?
-    };
-    if bind_options.need_protect {
-        crate::socket_protector::bypass_default_route_tunnel(
-            SockRef::from(&socket),
-            Some(remote_addr.ip()),
-        );
+    if must_bind_before_connect(bind_options) {
+        return bind_tcp_socket(remote_addr, bind_options).await;
     }
-    Ok(socket)
-}
-
-async fn new_tcp_socket(
-    remote_addr: SocketAddr,
-    bind_options: &TcpBindOptions,
-) -> Result<TcpSocket, TunnelError> {
     // A network namespace is a thread property, but the socket retains its
     // namespace after creation. Never keep the guard across connect().await.
     let socket =

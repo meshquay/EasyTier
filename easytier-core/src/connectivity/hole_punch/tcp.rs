@@ -953,16 +953,19 @@ where
         controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
-        if controller.from_peer_id.is_some_and(super::is_udp_only_peer) {
+        // Giga's RPC caller id (5a29ef00): None when the request did not come
+        // over the peer RPC transport.
+        let from_peer_id = controller.source_peer_id();
+        if from_peer_id.is_some_and(super::is_udp_only_peer) {
             // The initiator takes this answer as "no TCP punching here",
             // blacklists this node and stops punching it.
-            tracing::info!(from_peer_id = ?controller.from_peer_id, "tcp hole punch rpc declined (UDP-only peer)");
+            tracing::info!(?from_peer_id, "tcp hole punch rpc declined (UDP-only peer)");
             return Err(rpc_types::error::Error::InvalidServiceKey(
                 "TcpHolePunchRpc".to_owned(),
                 "UDP-only peer".to_owned(),
             ));
         }
-        if let Some(peer_id) = controller.from_peer_id {
+        if let Some(peer_id) = from_peer_id {
             // One round of slack: the initiator's round may end up to a round after this node's,
             // and an initiator on the same schedule must not be declined.
             let wait = self.backoff.remaining(peer_id, FAKETCP_ROUND_TIMEOUT);
@@ -1067,7 +1070,6 @@ where
             (None, None)
         };
         let backoff = self.backoff.clone();
-        let from_peer_id = controller.from_peer_id;
         tasks.spawn(async move {
             let _completion = completion;
             let _mapping_hold = mapping_hold;
@@ -3152,10 +3154,9 @@ mod tests {
     }
 
     fn from_peer(peer_id: PeerId) -> BaseController {
-        BaseController {
-            from_peer_id: Some(peer_id),
-            ..Default::default()
-        }
+        let mut controller = BaseController::default();
+        controller.set_peer_ids(peer_id, 0);
+        controller
     }
 
     async fn drain_rounds(server: &TcpHolePunchServer<TestHost>) {

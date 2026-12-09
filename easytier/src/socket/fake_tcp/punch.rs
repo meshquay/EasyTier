@@ -27,10 +27,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const PENDING_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_PENDING: usize = 128;
 
+/// Linux BPF and Windows WinDivert only: the macOS punch driver is not part
+/// of Giga's import (see `netfilter::create_punch_tun`).
 pub(crate) fn supported() -> bool {
     cfg!(any(
         target_os = "linux",
-        all(target_os = "macos", not(feature = "macos-ne")),
         all(windows, any(target_arch = "x86_64", target_arch = "x86"))
     ))
 }
@@ -42,7 +43,7 @@ fn unsupported(message: &str) -> io::Error {
 pub(super) fn validate_bind(bind: &TcpBindOptions) -> io::Result<SocketAddr> {
     if !supported() {
         return Err(unsupported(
-            "FakeTCP hole punching requires the Linux/macOS BPF or Windows WinDivert raw driver",
+            "FakeTCP hole punching requires the Linux BPF or Windows WinDivert raw driver",
         ));
     }
     let local = bind.local_addr.ok_or_else(|| {

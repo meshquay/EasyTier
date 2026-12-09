@@ -11,6 +11,9 @@ use std::{io, net::SocketAddr, sync::Arc};
 
 /// Punch mode deliberately requires a driver with bidirectional handshake
 /// capture and bounded cancellation. Legacy drivers retain their fallback.
+///
+/// Giga ships Windows and Linux only, so the macOS BPF punch driver is not
+/// imported: macOS keeps ordinary FakeTCP and reports punching unsupported.
 pub(super) fn create_punch_tun(
     interface_name: &str,
     remote: Option<SocketAddr>,
@@ -24,14 +27,6 @@ pub(super) fn create_punch_tun(
             local,
         )?));
     }
-    #[cfg(all(target_os = "macos", not(feature = "macos-ne")))]
-    {
-        return Ok(Arc::new(macos_bpf::MacosBpfTun::new_punch(
-            interface_name,
-            remote,
-            local,
-        )?));
-    }
     #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
     {
         let _ = (interface_name, remote);
@@ -39,7 +34,6 @@ pub(super) fn create_punch_tun(
     }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", not(feature = "macos-ne")),
         all(windows, any(target_arch = "x86_64", target_arch = "x86"))
     )))]
     {
