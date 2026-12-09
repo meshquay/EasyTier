@@ -1,4 +1,8 @@
-use std::{fmt, net::SocketAddr, sync::Arc};
+use std::{
+    fmt,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
 
 use async_trait::async_trait;
 
@@ -27,6 +31,10 @@ use crate::{
 };
 
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
+
+/// Giga: the error text of a refused UDP hole-punch RPC caller. Not
+/// `InvalidServiceKey`, so the initiator does not blacklist this node.
+const UDP_PUNCH_CALLER_DENIED: &str = "direct TCP entitlement denied";
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
 
@@ -171,8 +179,15 @@ fn both_easy_symmetric_response_to_rpc(
 /// Narrow source of peer-scoped UDP hole-punch RPC stubs.
 ///
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
+#[async_trait]
 pub trait UdpHolePunchRpcSource: Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
+
+    /// Giga: whether the caller of this node's UDP hole-punch RPCs may take
+    /// part in a hole punch with it: a known peer with the direct-TCP
+    /// entitlement, or a known peer that is not a credential peer (see
+    /// `PeerManagerCore::check_hole_punch_entitlement`).
+    async fn hole_punch_caller_entitled(&self, peer_id: PeerId) -> bool;
 
     fn rpc_stub(
         &self,
@@ -323,6 +338,9 @@ where
     T: UdpHolePunchTransportSink + 'static,
 {
     inner: CoreUdpHolePunchServer<R, T>,
+    /// Giga: decides who may call these RPCs. Weak because the peer source
+    /// owns the RPC registry this endpoint is registered in.
+    caller_gate: Weak<dyn UdpHolePunchRpcSource>,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -335,9 +353,37 @@ where
         transport_sink: Arc<T>,
         sym_punch_lock: UdpSymPunchLock,
         runtime: Arc<R>,
+        caller_gate: Weak<dyn UdpHolePunchRpcSource>,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner })
+        Arc::new(Self { inner, caller_gate })
+    }
+
+    /// Giga: every UDP hole-punch RPC checks its caller first, before a
+    /// listener is chosen or a punch packet is sent. A missing caller id, an
+    /// id this node does not know, an unentitled credential peer, and a gone
+    /// peer source are all refused. Nothing is recorded against the named
+    /// peer, so a forged id cannot get another peer blacklisted here.
+    async fn ensure_caller_entitled(
+        &self,
+        controller: &BaseController,
+    ) -> rpc_types::error::Result<PeerId> {
+        let Some(caller) = controller.source_peer_id() else {
+            tracing::warn!("udp hole punch rpc refused: caller peer id unknown");
+            return Err(anyhow::anyhow!("{UDP_PUNCH_CALLER_DENIED}: caller unknown").into());
+        };
+        let entitled = match self.caller_gate.upgrade() {
+            Some(gate) => gate.hole_punch_caller_entitled(caller).await,
+            None => false,
+        };
+        if !entitled {
+            tracing::warn!(
+                caller,
+                "udp hole punch rpc refused: caller unknown or not entitled to direct links"
+            );
+            return Err(anyhow::anyhow!(UDP_PUNCH_CALLER_DENIED).into());
+        }
+        Ok(caller)
     }
 
     pub(super) async fn start(&self) {
@@ -482,9 +528,10 @@ where
 
     async fn select_punch_listener(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SelectPunchListenerRequest,
     ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+        self.ensure_caller_entitled(&controller).await?;
         let response = UdpHolePunchInbound::select_punch_listener(
             self,
             select_listener_request_from_rpc(input),
@@ -497,9 +544,10 @@ where
 
     async fn send_punch_packet_cone(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketConeRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.ensure_caller_entitled(&controller).await?;
         UdpHolePunchInbound::send_punch_packet_cone(self, cone_request_from_rpc(input)?)
             .await
             .map_err(signal_error_to_rpc_error)?;
@@ -509,9 +557,10 @@ where
 
     async fn send_punch_packet_hard_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketHardSymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
+        self.ensure_caller_entitled(&controller).await?;
         let response = UdpHolePunchInbound::send_punch_packet_hard_sym(
             self,
             hard_symmetric_request_from_rpc(input)?,
@@ -524,9 +573,10 @@ where
 
     async fn send_punch_packet_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketEasySymRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.ensure_caller_entitled(&controller).await?;
         UdpHolePunchInbound::send_punch_packet_easy_sym(
             self,
             easy_symmetric_request_from_rpc(input)?,
@@ -539,9 +589,10 @@ where
 
     async fn send_punch_packet_both_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketBothEasySymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
+        self.ensure_caller_entitled(&controller).await?;
         let response = UdpHolePunchInbound::send_punch_packet_both_easy_sym(
             self,
             both_easy_symmetric_request_from_rpc(input)?,
@@ -886,5 +937,297 @@ mod tests {
             };
             assert_eq!(error.to_string(), expected_message);
         }
+    }
+
+    /// Giga: a UDP hole-punch caller gate with a fixed set of allowed peers.
+    struct FixedCallers(Vec<PeerId>);
+
+    #[async_trait]
+    impl UdpHolePunchRpcSource for FixedCallers {
+        fn local_peer_id(&self) -> PeerId {
+            1
+        }
+
+        async fn hole_punch_caller_entitled(&self, peer_id: PeerId) -> bool {
+            self.0.contains(&peer_id)
+        }
+
+        fn rpc_stub(
+            &self,
+            _dst_peer_id: PeerId,
+        ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            panic!("the server side never makes a stub")
+        }
+    }
+
+    /// Giga: counts every bind, listener, mapping and transport the UDP
+    /// punch server asks for; each one fails.
+    #[derive(Default)]
+    struct CountingRuntime {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingRuntime {
+        fn count(&self) -> anyhow::Error {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::anyhow!("counting test runtime")
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRuntime for CountingRuntime {
+        type Socket = crate::host::testkit::TestUdpSocket;
+
+        async fn bind_udp(
+            &self,
+            _options: crate::socket::udp::UdpBindOptions,
+        ) -> anyhow::Result<Arc<Self::Socket>> {
+            Err(self.count())
+        }
+
+        async fn resolve_udp_public_addr(
+            &self,
+            _socket: Arc<Self::Socket>,
+        ) -> anyhow::Result<crate::connectivity::hole_punch::udp::UdpResolvedPublicAddr> {
+            Err(self.count())
+        }
+
+        async fn create_listener(
+            &self,
+            _prefer_port_mapping: bool,
+        ) -> anyhow::Result<crate::connectivity::hole_punch::udp::UdpPunchListener<Self::Socket>>
+        {
+            Err(self.count())
+        }
+
+        async fn create_port_bound_listener(
+            &self,
+            _port: u16,
+        ) -> anyhow::Result<crate::connectivity::hole_punch::udp::UdpPunchListener<Self::Socket>>
+        {
+            Err(self.count())
+        }
+
+        async fn connect_with_socket(
+            &self,
+            _socket: Arc<Self::Socket>,
+            _remote: SocketAddr,
+        ) -> anyhow::Result<crate::connectivity::hole_punch::udp::UdpPunchSocket> {
+            Err(self.count())
+        }
+    }
+
+    #[async_trait]
+    impl UdpHolePunchTransportSink for CountingRuntime {
+        async fn add_client_transport(
+            &self,
+            _connected: crate::connectivity::transport::ConnectedUdpSession,
+            _requested_url: url::Url,
+        ) -> anyhow::Result<()> {
+            Err(self.count())
+        }
+
+        async fn add_server_transport(
+            &self,
+            _connected: crate::connectivity::transport::ConnectedUdpSession,
+            _requested_url: url::Url,
+        ) -> anyhow::Result<()> {
+            Err(self.count())
+        }
+    }
+
+    #[async_trait]
+    impl StunInfoProvider for CountingRuntime {
+        fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+            crate::proto::common::StunInfo::default()
+        }
+
+        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            Err(self.count())
+        }
+
+        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            Err(self.count())
+        }
+
+        fn update_stun_info(&self) {}
+    }
+
+    fn caller(peer_id: Option<PeerId>) -> BaseController {
+        let mut controller = BaseController::default();
+        if let Some(peer_id) = peer_id {
+            controller.set_peer_ids(peer_id, 1);
+        }
+        controller
+    }
+
+    /// Calls all five UDP hole-punch RPCs as `caller` and asserts that each
+    /// is refused at the caller gate.
+    async fn assert_all_rpcs_denied<R, T>(
+        endpoint: &UdpHolePunchRpcEndpoint<R, T>,
+        caller_id: Option<PeerId>,
+    ) where
+        R: UdpHolePunchRuntime,
+        T: UdpHolePunchTransportSink + 'static,
+    {
+        let errors = [
+            UdpHolePunchRpc::select_punch_listener(
+                endpoint,
+                caller(caller_id),
+                SelectPunchListenerRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_cone(
+                endpoint,
+                caller(caller_id),
+                SendPunchPacketConeRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_hard_sym(
+                endpoint,
+                caller(caller_id),
+                SendPunchPacketHardSymRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_easy_sym(
+                endpoint,
+                caller(caller_id),
+                SendPunchPacketEasySymRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_both_easy_sym(
+                endpoint,
+                caller(caller_id),
+                SendPunchPacketBothEasySymRequest::default(),
+            )
+            .await
+            .map(drop),
+        ];
+        for result in errors {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(UDP_PUNCH_CALLER_DENIED),
+                "{error}"
+            );
+            assert!(!matches!(
+                error,
+                rpc_types::error::Error::InvalidServiceKey(..)
+            ));
+        }
+    }
+
+    /// Giga (FakeTCP port review (b)): with the peer manager as the caller
+    /// gate, as in production, all five UDP hole-punch RPCs refuse a caller
+    /// id that no route entry and no link knows (made up by the sender), and
+    /// this node's own id, before they parse the request, pick a listener or
+    /// send a punch packet. A known admin peer gets past the gate.
+    #[tokio::test]
+    async fn udp_punch_rpcs_deny_an_unknown_caller_id() {
+        use crate::peers::{
+            PeerConnectionOrigin,
+            peer_manager::{
+                PeerManagerCore,
+                direct_tcp_entitlement_tests::{connect, start_admin, wait_until},
+            },
+        };
+
+        let a = start_admin(63).await;
+        let b = start_admin(64).await;
+        let (linked, _) = connect(
+            &a,
+            PeerConnectionOrigin::Manual,
+            &b,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        linked.unwrap();
+        let b_id = b.my_peer_id();
+        wait_until("A to know B", || {
+            let a = a.clone();
+            async move { a.check_hole_punch_entitlement(b_id).await }
+        })
+        .await;
+
+        let runtime = Arc::new(CountingRuntime::default());
+        let caller_gate: Weak<PeerManagerCore> = Arc::downgrade(&a);
+        let endpoint = UdpHolePunchRpcEndpoint::new(
+            runtime.clone(),
+            runtime.clone(),
+            UdpSymPunchLock::default(),
+            runtime.clone(),
+            caller_gate,
+        );
+        let unknown: PeerId = 0x5eed_beef;
+        assert!(a.get_route().get_peer_info(unknown).await.is_none());
+        assert_all_rpcs_denied(&endpoint, Some(unknown)).await;
+        assert_all_rpcs_denied(&endpoint, Some(a.my_peer_id())).await;
+        assert_eq!(runtime.calls(), 0);
+
+        let error = UdpHolePunchRpc::send_punch_packet_hard_sym(
+            &*endpoint,
+            caller(Some(b_id)),
+            SendPunchPacketHardSymRequest::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error.to_string().contains(UDP_PUNCH_CALLER_DENIED),
+            "{error}"
+        );
+
+        for core in [a, b] {
+            core.clear_resources().await;
+        }
+    }
+
+    /// Giga (FakeTCP port review, UDP): the gate also refuses an unentitled
+    /// caller, a missing caller id and a gone peer source, before any work.
+    /// An allowed caller gets past the gate on the same endpoint.
+    #[tokio::test]
+    async fn udp_punch_rpcs_check_the_caller_before_any_work() {
+        let runtime = Arc::new(CountingRuntime::default());
+        let gate = Arc::new(FixedCallers(vec![7]));
+        let caller_gate: Weak<FixedCallers> = Arc::downgrade(&gate);
+        let endpoint = UdpHolePunchRpcEndpoint::new(
+            runtime.clone(),
+            runtime.clone(),
+            UdpSymPunchLock::default(),
+            runtime.clone(),
+            caller_gate,
+        );
+        // 0x5eed_beef: an id no peer has; 8: a known peer without the right.
+        for caller_id in [Some(0x5eed_beef), Some(8), None] {
+            assert_all_rpcs_denied(&endpoint, caller_id).await;
+        }
+        assert_eq!(runtime.calls(), 0);
+
+        // The allowed caller passes the gate: the empty request now fails in
+        // parsing, not at the gate.
+        let error = UdpHolePunchRpc::send_punch_packet_hard_sym(
+            &*endpoint,
+            caller(Some(7)),
+            SendPunchPacketHardSymRequest::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error.to_string().contains(UDP_PUNCH_CALLER_DENIED),
+            "{error}"
+        );
+
+        // A peer source that is gone denies too.
+        drop(gate);
+        assert_all_rpcs_denied(&endpoint, Some(7)).await;
+        assert_eq!(runtime.calls(), 0);
     }
 }

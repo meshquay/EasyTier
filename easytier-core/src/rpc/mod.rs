@@ -8,6 +8,8 @@ pub(crate) mod dispatch;
 #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
 pub(crate) mod operation;
 pub mod packet;
+#[cfg(test)]
+mod peer_ids_tests;
 pub mod server;
 pub mod service_registry;
 pub mod standalone;

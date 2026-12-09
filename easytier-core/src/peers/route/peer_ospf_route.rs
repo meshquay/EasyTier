@@ -4820,6 +4820,12 @@ impl Route for PeerRoute {
         self.service_impl.get_peer_groups(peer_id)
     }
 
+    fn get_credential_info_by_pubkey(&self, peer_pubkey: &[u8]) -> Option<TrustedCredentialPubkey> {
+        self.service_impl
+            .synced_route_info
+            .get_credential_info_by_pubkey(peer_pubkey)
+    }
+
     async fn refresh_acl_groups(&self) {
         if self.service_impl.refresh_acl_groups().await {
             self.session_mgr.sync_now("refresh_acl_groups");
@@ -6373,6 +6379,90 @@ mod tests {
             2
         );
         assert!(route.service_impl.get_peer_groups(3).is_empty());
+
+        route.stop().await;
+    }
+
+    /// Giga (c28f7bb): a credential sender may publish only the proxy CIDRs
+    /// its credential's scope covers; the rest are dropped on receipt.
+    #[tokio::test]
+    async fn sync_route_info_credential_sender_filters_proxy_cidrs_by_credential_scope() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let from_peer_id: PeerId = 2;
+        // `CountingInterface` reports `[peer_id; 32]` as the peer's public key.
+        let credential_pubkey = vec![from_peer_id as u8; 32];
+        *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 1,
+            peers: Arc::new(Mutex::new(vec![from_peer_id])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                from_peer_id,
+                Some(PeerIdentityType::Credential),
+            )]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+        route
+            .service_impl
+            .synced_route_info
+            .replace_trusted_credential_pubkeys(&HashMap::from([(
+                credential_pubkey.clone(),
+                TrustedCredentialPubkey {
+                    pubkey: credential_pubkey,
+                    expiry_unix: i64::MAX,
+                    allowed_proxy_cidrs: vec![
+                        "10.10.0.0/16".to_string(),
+                        "2001:db8::/32".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            )]));
+        route.service_impl.get_or_create_session(from_peer_id);
+
+        let sender_info = RoutePeerInfo {
+            peer_id: from_peer_id,
+            version: 1,
+            proxy_cidrs: vec![
+                "10.10.0.0/16".to_string(),
+                "10.10.1.0/24".to_string(),
+                "10.10.1.1/32".to_string(),
+                "10.9.0.0/16".to_string(),
+                "10.0.0.0/8".to_string(),
+                "2001:db8:1::/64".to_string(),
+                "2001:db9::/48".to_string(),
+                "not-a-cidr".to_string(),
+            ],
+            ..Default::default()
+        };
+        let raw_info = raw_route_peer_info(&sender_info);
+
+        route
+            .session_mgr
+            .do_sync_route_info(
+                from_peer_id,
+                1,
+                true,
+                Some(vec![sender_info]),
+                Some(vec![raw_info]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        {
+            let guard = route.service_impl.synced_route_info.peer_infos.read();
+            let stored = guard.get(&from_peer_id).unwrap();
+            assert_eq!(
+                stored.proxy_cidrs,
+                vec![
+                    "10.10.0.0/16".to_string(),
+                    "10.10.1.0/24".to_string(),
+                    "10.10.1.1/32".to_string(),
+                    "2001:db8:1::/64".to_string(),
+                ]
+            );
+        }
 
         route.stop().await;
     }

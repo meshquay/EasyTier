@@ -58,7 +58,7 @@ use super::{
     util::shrink_dashmap,
     whitelist::check_network_in_relay_whitelist,
 };
-use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
+use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap, TrustedCredentialPubkey};
 
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
 
@@ -1010,6 +1010,29 @@ impl ForeignNetworkManager {
         self.data
             .get_network_entry(network_name)
             .is_some_and(|entry| Self::credential_pubkey_is_trusted(&entry, remote_static_pubkey))
+    }
+
+    /// The trusted credential (with its groups) for `remote_static_pubkey` in
+    /// an already established foreign network entry: the entry's own
+    /// credentials first, then those learned from the network's admin nodes.
+    pub(crate) async fn get_existing_credential_info_by_pubkey(
+        &self,
+        network_name: &str,
+        remote_static_pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        let entry = self.data.get_network_entry(network_name)?;
+        if let Some(credential) = entry
+            .peer_context
+            .credential_manager()
+            .get_trusted_credential_by_pubkey(remote_static_pubkey)
+        {
+            return Some(credential);
+        }
+
+        entry
+            .peer_map
+            .get_credential_info_by_pubkey(remote_static_pubkey)
+            .await
     }
 
     pub async fn add_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {

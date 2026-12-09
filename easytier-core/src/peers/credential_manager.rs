@@ -909,6 +909,25 @@ impl CredentialManager {
             .find(|entry| entry.pubkey == encoded_pubkey && entry.is_active_at(now))
     }
 
+    /// The active credential issued for `pubkey`, with its groups, from the
+    /// base, managed and ephemeral sets. Revoked (removed) and expired
+    /// credentials are not returned.
+    pub fn get_trusted_credential_by_pubkey(
+        &self,
+        pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        let now = current_unix_timestamp();
+        let encoded = BASE64_STANDARD.encode(pubkey);
+        let state = self.state.lock().unwrap();
+        state
+            .base
+            .values()
+            .chain(state.managed.values())
+            .chain(state.ephemeral.values())
+            .find(|entry| entry.pubkey == encoded && entry.is_active_at(now))
+            .and_then(CredentialEntry::to_trusted_credential)
+    }
+
     pub fn list_credentials(&self) -> Vec<CredentialInfo> {
         let now = current_unix_timestamp();
 
@@ -1395,6 +1414,80 @@ mod tests {
                 .is_none()
         );
         assert!(mgr.get_trusted_pubkeys("sec").is_empty());
+    }
+
+    fn public_key_of_secret(secret: &str) -> Vec<u8> {
+        let private_bytes: [u8; 32] = BASE64_STANDARD.decode(secret).unwrap().try_into().unwrap();
+        PublicKey::from(&StaticSecret::from(private_bytes))
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn trusted_credential_by_pubkey_covers_every_credential_set() {
+        let mgr = CredentialManager::new();
+
+        let base = mgr.generate_credential(
+            vec!["guest".to_string()],
+            false,
+            vec![],
+            Duration::from_secs(3600),
+        );
+        let base_pubkey = public_key_of_secret(&base.secret);
+        let found = mgr.get_trusted_credential_by_pubkey(&base_pubkey).unwrap();
+        assert_eq!(found.pubkey, base_pubkey);
+        assert_eq!(found.groups, vec!["guest".to_string()]);
+
+        let managed = managed_credential("managed", 3, current_unix_timestamp() + 60);
+        mgr.install_initial_managed_credentials(std::slice::from_ref(&managed))
+            .unwrap();
+        let managed_pubkey = public_key_of_secret(&managed.credential_secret);
+        assert_eq!(
+            mgr.get_trusted_credential_by_pubkey(&managed_pubkey)
+                .unwrap()
+                .groups,
+            vec!["ops".to_string()]
+        );
+
+        let ephemeral_pubkey = [9u8; 32];
+        let ephemeral_id = mgr
+            .register_ephemeral_credential(ephemeral_pubkey, vec!["attached".to_string()])
+            .unwrap();
+        assert_eq!(
+            mgr.get_trusted_credential_by_pubkey(&ephemeral_pubkey)
+                .unwrap()
+                .groups,
+            vec!["attached".to_string()]
+        );
+
+        assert!(mgr.get_trusted_credential_by_pubkey(&[1u8; 32]).is_none());
+
+        assert!(mgr.revoke_credential(&base.credential_id).unwrap());
+        assert!(mgr.get_trusted_credential_by_pubkey(&base_pubkey).is_none());
+        assert!(mgr.revoke_ephemeral_credential(ephemeral_id));
+        assert!(
+            mgr.get_trusted_credential_by_pubkey(&ephemeral_pubkey)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn trusted_credential_by_pubkey_skips_expired_credentials() {
+        let mgr = CredentialManager::new();
+        let expired =
+            mgr.generate_credential(vec!["guest".to_string()], false, vec![], Duration::ZERO);
+        assert!(
+            mgr.get_trusted_credential_by_pubkey(&public_key_of_secret(&expired.secret))
+                .is_none()
+        );
+
+        let managed = managed_credential("expired-managed", 4, current_unix_timestamp() - 1);
+        mgr.install_initial_managed_credentials(std::slice::from_ref(&managed))
+            .unwrap();
+        assert!(
+            mgr.get_trusted_credential_by_pubkey(&public_key_of_secret(&managed.credential_secret))
+                .is_none()
+        );
     }
 
     #[test]
