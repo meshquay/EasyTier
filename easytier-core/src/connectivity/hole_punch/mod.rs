@@ -10,6 +10,7 @@ use crate::peers::PeerConnectionOrigin;
 use crate::proto::rpc_types::{controller::BaseController, handler::Handler};
 use crate::tunnel::Tunnel;
 
+pub(crate) mod mapped_addr;
 mod peer_adapters;
 pub(crate) mod policy;
 pub mod port_mapping;

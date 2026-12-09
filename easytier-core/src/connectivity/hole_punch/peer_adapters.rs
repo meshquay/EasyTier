@@ -158,6 +158,10 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::faketcp_punch_options(self)
     }
 
+    fn overlay_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+        PeerManagerCore::virtual_ipv4(self)
+    }
+
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
         PeerManagerCore::p2p_demand_notify(self)
     }

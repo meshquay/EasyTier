@@ -119,6 +119,12 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
         FakeTcpPunchOptions::default()
     }
 
+    /// This node's virtual IPv4 address and network, which a punch round must
+    /// not target (H1, `mapped_addr`).
+    fn overlay_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+        None
+    }
+
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate>;
@@ -357,21 +363,13 @@ impl PunchMode {
     }
 }
 
+/// H1: a mapped address must be global unicast IPv4 (`super::mapped_addr`).
+/// The overlay check, which needs this node's address, is
+/// `mapped_addr::check_peer_addr`, made before a round dials or sprays.
 fn validate_mapped_addr(addr: SocketAddr, is_v6: bool) -> anyhow::Result<SocketAddr> {
-    anyhow::ensure!(
-        addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
-        "invalid TCP hole-punch mapped address {addr}"
-    );
-    anyhow::ensure!(
-        addr.is_ipv6() == is_v6,
-        "TCP hole-punch address family mismatch"
-    );
-    Ok(addr)
+    super::mapped_addr::validate(addr, is_v6)
 }
 
-// TODO(WP3b): H1 mapped-address validation. This checks only the form of
-// the address a peer sends; WP3b checks it against what this node knows of
-// that peer before dialing or spraying toward it.
 fn decode_mapped_addr(addr: crate::proto::common::SocketAddr) -> anyhow::Result<SocketAddr> {
     // The generic proto conversion truncates ports and defaults missing IPs.
     anyhow::ensure!(
@@ -1118,6 +1116,14 @@ where
             );
         }
 
+        // H1: the caller's address, checked before any port, mapping or dial.
+        super::mapped_addr::check_peer_addr(
+            from_peer_id,
+            remote_mapped_addr,
+            self.peer_source
+                .upgrade()
+                .and_then(|source| source.overlay_ipv4()),
+        )?;
         let local_port = select_local_port(
             self.host.as_ref(),
             self.socket_context.clone(),
@@ -1529,6 +1535,12 @@ where
                 .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?,
         )?;
         validate_mapped_addr(remote_addr, local_mapped_addr.is_ipv6())?;
+        // H1: the responder's address, checked before any dial, spray or listen.
+        super::mapped_addr::check_peer_addr(
+            Some(dst_peer_id),
+            remote_addr,
+            self.peer_source.overlay_ipv4(),
+        )?;
         tracing::info!(
             dst_peer_id,
             local_port,
@@ -4747,5 +4759,182 @@ mod tests {
         assert!(options.bind.only_v6);
         assert_eq!(options.bind.reuse_addr, Some(true));
         assert!(options.bind.reuse_port);
+    }
+
+    /// H1: entitled callers with this node's overlay set to a public range,
+    /// so only the overlay check can refuse an address in it.
+    struct OverlayCallers;
+
+    const H1_OVERLAY: &str = "1.2.3.4/24";
+
+    #[async_trait]
+    impl TcpHolePunchPeerSource for OverlayCallers {
+        fn local_peer_id(&self) -> PeerId {
+            1
+        }
+        fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+            P2pPolicyFlags::default()
+        }
+        fn tcp_hole_punching_disabled(&self) -> bool {
+            false
+        }
+        fn overlay_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+            Some(H1_OVERLAY.parse().unwrap())
+        }
+        fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+            Arc::new(ExternalTaskSignal::new())
+        }
+        async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+            Vec::new()
+        }
+        async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
+            true
+        }
+        fn rpc_stub(
+            &self,
+            _: PeerId,
+        ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            panic!("the responder tests do not call out")
+        }
+    }
+
+    static OVERLAY_CALLERS: std::sync::LazyLock<Arc<OverlayCallers>> =
+        std::sync::LazyLock::new(|| Arc::new(OverlayCallers));
+
+    /// `test_server` with `OverlayCallers` as the peer source.
+    fn h1_server(host: TestHost) -> Arc<TcpHolePunchServer<TestHost>> {
+        let events = host.events.clone();
+        let peer_source: Weak<OverlayCallers> = Arc::downgrade(&*OVERLAY_CALLERS);
+        let server = TcpHolePunchServer::new(
+            Arc::new(host),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events,
+                fail_fake_upgrade: false,
+            }),
+            true,
+            peer_source,
+        );
+        server.set_faketcp_sweep(true);
+        server.stopping.store(false, Ordering::Release);
+        server
+    }
+
+    /// H1: a responder refuses a mapped address before it opens a socket,
+    /// holds a mapping or dials.
+    #[tokio::test]
+    async fn h1_responder_refuses_a_mapped_addr_before_any_socket_or_dial() {
+        let _release = super::super::mapped_addr::release_rules::on();
+        for (text, faketcp) in [
+            ("10.0.0.5:31000", true),
+            ("172.16.0.5:31000", false),
+            ("192.168.1.5:31000", true),
+            ("100.64.0.5:31000", true),
+            ("198.51.100.2:31000", true),
+            ("198.18.0.1:31000", false),
+            ("127.0.0.1:31000", true),
+            ("169.254.1.1:31000", true),
+            ("0.1.2.3:31000", true),
+            ("255.255.255.255:31000", true),
+            ("240.0.0.1:31000", true),
+            ("224.0.0.1:31000", false),
+            ("1.1.1.1:0", true),
+            // This node's overlay (`H1_OVERLAY`), a public range here.
+            ("1.2.3.9:31000", true),
+            ("1.2.3.9:31000", false),
+            // IPv6 targets are refused in FakeTCP and ordinary TCP rounds.
+            ("[2001:4860::1]:31000", true),
+            ("[2001:4860::1]:31000", false),
+            ("[::1]:31000", false),
+            ("[fe80::1]:31000", false),
+            ("[fd00::1]:31000", false),
+            ("[::ffff:127.0.0.1]:31000", false),
+            ("[::ffff:10.0.0.5]:31000", false),
+        ] {
+            let events = Events::default();
+            let server = h1_server(TestHost::new(true, events.clone()));
+            let mut request = faketcp_request();
+            request.connector_mapped_addr = Some(text.parse::<SocketAddr>().unwrap().into());
+            request.faketcp_version = faketcp.then_some(1);
+            request.sweep = faketcp.then_some(true);
+            assert!(
+                server
+                    .exchange_mapped_addr(from_peer(2), request)
+                    .await
+                    .is_err(),
+                "{text}"
+            );
+            drain_rounds(&server).await;
+            let events = events.lock().unwrap();
+            assert!(events.is_empty(), "{text}: {events:?}");
+        }
+
+        // A global unicast address outside the overlay runs the round.
+        let events = Events::default();
+        let server = h1_server(TestHost::new(true, events.clone()));
+        let mut request = faketcp_request();
+        request.connector_mapped_addr = Some("1.2.4.9:31000".parse::<SocketAddr>().unwrap().into());
+        let response = server
+            .exchange_mapped_addr(from_peer(2), request)
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(1));
+        drain_rounds(&server).await;
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Connected(url)
+                if url.as_str() == "faketcp://1.2.4.9:31000")),
+            "{events:?}"
+        );
+    }
+
+    /// H1: an initiator refuses the responder's mapped address before it dials,
+    /// sprays or listens for it.
+    #[tokio::test]
+    async fn h1_initiator_refuses_a_mapped_addr_before_any_dial_or_spray() {
+        // Release rules refuse the stub responder's 198.51.100.2.
+        let _release = super::super::mapped_addr::release_rules::on();
+        for peer_nat_type in [NatType::Symmetric, NatType::PortRestricted] {
+            let events = Events::default();
+            let mut data =
+                test_connector(TestHost::new(true, events.clone()), true, Some(1), false);
+            data.peer_source = Arc::new(TestPeers {
+                enabled: true,
+                punch: SPRAY_ON,
+                events: events.clone(),
+                supported_version: Some(1),
+                responder: None,
+                peer_nat_type,
+            });
+            let error = data.do_punch_as_initiator(2).await.unwrap_err();
+            assert!(error.to_string().contains("refused"), "{error}");
+
+            let events = events.lock().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::Exchange(_)))
+            );
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    Event::Connect(_)
+                        | Event::Spray(..)
+                        | Event::Connected(_)
+                        | Event::Accepted(..)
+                )),
+                "{events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::Bind(options)
+                    if options.purpose == TcpListenPurpose::FakeTcpHolePunch)),
+                "{events:?}"
+            );
+        }
     }
 }

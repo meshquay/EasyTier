@@ -152,6 +152,9 @@ management-rpc = ["easytier-proto/api"]
 proxy-cidr-monitor = []
 rich-config-errors = ["dep:ariadne"]
 tcp-hole-punch = []
+# Lab builds only: lets private, CGNAT, overlay, documentation and benchmarking
+# hole-punch mapped addresses through. Release builds must never enable it.
+faketcp-lab-private-addrs = []
 smoltcp = ["proxy-packet"]
 proxy-packet = [
     "wrapped-transport",
