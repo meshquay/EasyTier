@@ -38,6 +38,7 @@
 //! and [`server.rs`](https://github.com/dndx/phantun/blob/main/phantun/src/bin/server.rs) files
 //! from the `phantun` crate for how to use this library in client/server mode, respectively.
 
+use super::fec;
 use super::packet::*;
 use bytes::{Bytes, BytesMut};
 use crossbeam::atomic::AtomicCell;
@@ -48,7 +49,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::sync::broadcast;
 use tokio::time;
@@ -56,10 +57,173 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, trace, warn};
 
 const TIMEOUT: time::Duration = time::Duration::from_secs(1);
-const MPMC_BUFFER_LEN: usize = 512;
+// Per-connection receive queue; sized with the driver queue for bursts at
+// streaming bitrates.
+pub(super) const MPMC_BUFFER_LEN: usize = 4096;
 const TCP_OPTION_END: u8 = 0;
 const TCP_OPTION_NOP: u8 = 1;
 const TCP_OPTION_SACK: u8 = 5;
+// Present only in negotiated punch v1. Match at the raw datagram boundary,
+// before exposing bytes to AsyncRead; legacy zero gap filler cannot match.
+const PUNCH_MAGIC: &[u8; 8] = b"ETFP\x01\0\0\0";
+const PUNCH_HEADER_LEN: usize = 12;
+// Redundant envelope: v1 plus a per-socket datagram id, sent when this host
+// transmits every datagram more than once. Receivers accept each id once.
+const PUNCH_REDUNDANT_MAGIC: &[u8; 8] = b"ETFP\x02\0\0\0";
+const PUNCH_REDUNDANT_HEADER_LEN: usize = 16;
+pub(super) const REDUNDANT_WINDOW: u32 = 1024;
+const MAX_TX_COPIES: u8 = 8;
+
+/// Copies of each punch datagram this host sends, and the gap between copies.
+/// An embedding process sets it with [`set_tx_redundancy`]; otherwise
+/// `EASYTIER_FAKETCP_TX_COPIES` (1-8, default 1) and
+/// `EASYTIER_FAKETCP_TX_SPACING_MS` (0-20, default 2) set it per host, so only
+/// the side with a lossy upstream pays for the extra copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TxRedundancy {
+    copies: u8,
+    spacing: time::Duration,
+}
+
+static CONFIGURED_TX_REDUNDANCY: std::sync::Mutex<Option<TxRedundancy>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the redundancy of FakeTCP connections punched from now on, overriding
+/// the environment. Copies are clamped to 1-8 and the spacing to 20 ms.
+pub fn set_tx_redundancy(copies: u8, spacing: time::Duration) {
+    let redundancy = TxRedundancy::clamped(copies, spacing);
+    info!(?redundancy, "FakeTCP punch redundancy configured");
+    *CONFIGURED_TX_REDUNDANCY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(redundancy);
+}
+
+impl TxRedundancy {
+    pub(super) const SINGLE: Self = Self {
+        copies: 1,
+        spacing: time::Duration::ZERO,
+    };
+
+    #[cfg(test)]
+    pub(super) fn new(copies: u8, spacing: time::Duration) -> Self {
+        Self { copies, spacing }
+    }
+
+    fn clamped(copies: u8, spacing: time::Duration) -> Self {
+        let copies = copies.clamp(1, MAX_TX_COPIES);
+        if copies == 1 {
+            return Self::SINGLE;
+        }
+        Self {
+            copies,
+            spacing: spacing.min(time::Duration::from_millis(20)),
+        }
+    }
+
+    fn current() -> Self {
+        let configured = *CONFIGURED_TX_REDUNDANCY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        configured.unwrap_or_else(Self::from_env)
+    }
+
+    fn from_env() -> Self {
+        static CONFIG: std::sync::OnceLock<TxRedundancy> = std::sync::OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let read = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
+            let copies = read("EASYTIER_FAKETCP_TX_COPIES")
+                .unwrap_or(1)
+                .min(u64::from(MAX_TX_COPIES)) as u8;
+            let spacing_ms = read("EASYTIER_FAKETCP_TX_SPACING_MS").unwrap_or(2);
+            let redundancy = Self::clamped(copies, time::Duration::from_millis(spacing_ms));
+            if redundancy != Self::SINGLE {
+                info!(?redundancy, "FakeTCP punch datagrams are sent redundantly");
+            }
+            redundancy
+        })
+    }
+}
+
+enum Envelope {
+    /// A datagram, with its id when the sender numbers them.
+    Datagram(Option<u32>),
+    Parity,
+    Report,
+}
+
+/// Splits one envelope header: (header length, kind). The FEC envelopes exist
+/// only on a flow whose peer advertised them (`fec`).
+fn envelope_header(data: &[u8], fec: bool) -> Option<(usize, Envelope)> {
+    if data.len() >= PUNCH_HEADER_LEN && &data[..8] == PUNCH_MAGIC {
+        Some((PUNCH_HEADER_LEN, Envelope::Datagram(None)))
+    } else if data.len() >= PUNCH_REDUNDANT_HEADER_LEN && &data[..8] == PUNCH_REDUNDANT_MAGIC {
+        Some((
+            PUNCH_REDUNDANT_HEADER_LEN,
+            Envelope::Datagram(Some(u32::from_be_bytes(data[12..16].try_into().unwrap()))),
+        ))
+    } else if fec && data.len() >= PUNCH_HEADER_LEN && &data[..8] == fec::PARITY_MAGIC {
+        Some((PUNCH_HEADER_LEN, Envelope::Parity))
+    } else if fec && data.len() >= PUNCH_HEADER_LEN && &data[..8] == fec::REPORT_MAGIC {
+        Some((PUNCH_HEADER_LEN, Envelope::Report))
+    } else {
+        None
+    }
+}
+
+/// Accepts each redundant datagram id once. Ids that fall behind the newest
+/// by a full window count as already delivered.
+#[derive(Default)]
+pub(super) struct RedundantWindow {
+    newest: Option<u32>,
+    seen: [u64; (REDUNDANT_WINDOW / 64) as usize],
+}
+
+impl RedundantWindow {
+    fn slot(id: u32) -> (usize, u64) {
+        let bit = id % REDUNDANT_WINDOW;
+        ((bit / 64) as usize, 1 << (bit % 64))
+    }
+
+    pub(super) fn newest(&self) -> Option<u32> {
+        self.newest
+    }
+
+    /// Whether `id` is inside the window and was accepted.
+    pub(super) fn contains(&self, id: u32) -> bool {
+        let (word, mask) = Self::slot(id);
+        self.newest
+            .is_some_and(|newest| newest.wrapping_sub(id) < REDUNDANT_WINDOW)
+            && self.seen[word] & mask != 0
+    }
+
+    pub(super) fn accept(&mut self, id: u32) -> bool {
+        let (word, mask) = Self::slot(id);
+        let Some(newest) = self.newest else {
+            self.newest = Some(id);
+            self.seen[word] |= mask;
+            return true;
+        };
+        let ahead = id.wrapping_sub(newest) as i32;
+        if ahead > 0 {
+            if ahead as u32 >= REDUNDANT_WINDOW {
+                self.seen = Default::default();
+            } else {
+                for step in 1..=ahead as u32 {
+                    let (w, m) = Self::slot(newest.wrapping_add(step));
+                    self.seen[w] &= !m;
+                }
+            }
+            self.newest = Some(id);
+            self.seen[word] |= mask;
+            return true;
+        }
+        if newest.wrapping_sub(id) >= REDUNDANT_WINDOW || self.seen[word] & mask != 0 {
+            return false;
+        }
+        self.seen[word] |= mask;
+        true
+    }
+}
 
 struct TcpOptionIter<'a> {
     remaining: &'a [u8],
@@ -158,6 +322,7 @@ pub enum State {
     Idle,
     SynSent,
     Established,
+    Capturing,
 }
 
 pub struct Socket {
@@ -172,6 +337,20 @@ pub struct Socket {
     ack: AtomicU32,
     last_ack: AtomicU32,
     state: AtomicCell<State>,
+    captured_handshake: bool,
+    /// Datagrams split out of a coalesced segment, returned one per recv.
+    pending: std::sync::Mutex<std::collections::VecDeque<Bytes>>,
+    tx_redundancy: TxRedundancy,
+    tx_datagram_id: AtomicU32,
+    rx_redundant: std::sync::Mutex<RedundantWindow>,
+    /// Whether the peer advertised [`fec::CAPABLE_WINDOW`]; once seen, it
+    /// holds for the life of the socket.
+    peer_fec: AtomicBool,
+    fec_tx: std::sync::Mutex<fec::Sender>,
+    fec_rx: std::sync::Mutex<fec::Receiver>,
+    /// Wakes the parity timer when a datagram opens a group.
+    fec_wake: Arc<tokio::sync::Notify>,
+    closed: tokio::sync::Notify,
 }
 
 /// A socket that represents a unique TCP connection between a server and client.
@@ -208,16 +387,69 @@ impl Socket {
                 ack: AtomicU32::new(ack.unwrap_or(0)),
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
                 state: AtomicCell::new(state),
+                captured_handshake: state == State::Capturing,
+                pending: Default::default(),
+                tx_redundancy: if state == State::Capturing {
+                    TxRedundancy::current()
+                } else {
+                    TxRedundancy::SINGLE
+                },
+                tx_datagram_id: AtomicU32::new(0),
+                rx_redundant: Default::default(),
+                peer_fec: Default::default(),
+                fec_tx: Default::default(),
+                fec_rx: Default::default(),
+                fec_wake: Default::default(),
+                closed: tokio::sync::Notify::new(),
             },
             incoming_tx,
         )
+    }
+
+    /// A capture-owned socket has one raw receive owner in punch::Capture.
+    /// Its sender is handed to that reader before connect/listen begins.
+    pub(super) fn capturing(
+        tun: Arc<dyn Tun>,
+        local: SocketAddr,
+        remote: SocketAddr,
+        mac: Option<MacAddr>,
+    ) -> (Self, flume::Sender<Bytes>) {
+        let shared = Arc::new(Shared {
+            state: RwLock::new(StackState::default()),
+            tun: tun.clone(),
+            tuples_purge: broadcast::channel(1).0,
+        });
+        let (socket, sender) = Self::new(
+            shared.clone(),
+            tun,
+            local,
+            remote,
+            mac.unwrap_or_default(),
+            None,
+            None,
+            State::Capturing,
+        );
+        (socket, sender)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_tx_redundancy(&mut self, redundancy: TxRedundancy) {
+        self.tx_redundancy = redundancy;
+    }
+
+    pub(super) fn finish_capture(&self, seq: u32, ack: u32, remote_mac: MacAddr) {
+        self.seq.store(seq, Ordering::Relaxed);
+        self.ack.store(ack, Ordering::Relaxed);
+        self.last_ack.store(ack, Ordering::Relaxed);
+        self.remote_mac.store(Some(remote_mac));
+        self.state.store(State::Established);
     }
 
     fn build_tcp_packet(&self, flags: u8, payload: Option<&[u8]>) -> Bytes {
         let ack = self.ack.load(Ordering::Relaxed);
         self.last_ack.store(ack, Ordering::Relaxed);
 
-        build_tcp_packet(
+        build_tcp_packet_with_window(
             self.local_mac,
             self.remote_mac.load().unwrap_or_default(),
             self.local_addr,
@@ -225,6 +457,11 @@ impl Socket {
             self.seq.load(Ordering::Relaxed),
             ack,
             flags,
+            if self.captured_handshake {
+                fec::CAPABLE_WINDOW
+            } else {
+                0xffff
+            },
             payload,
         )
     }
@@ -237,22 +474,183 @@ impl Socket {
     /// A return of `None` means the Tun socket returned an error
     /// and this socket must be closed.
     pub fn try_send(&self, payload: &[u8]) -> Option<()> {
-        match self.state.load() {
-            State::Established => {
-                let buf = self.build_tcp_packet(TCP_FLAG_ACK, Some(payload));
-                self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
-                self.tun.try_send(&buf).ok().and(Some(()))
+        if self.state.load() != State::Established {
+            return None;
+        }
+        if !self.captured_handshake {
+            let buf = self.build_data_segment(payload);
+            return self.tun.try_send(&buf).ok().and(Some(()));
+        }
+        if payload.is_empty() {
+            return Some(());
+        }
+        // Leave room for IPv6 + TCP + the punch envelope.
+        if payload.len() > 65_000 {
+            return None;
+        }
+        let redundancy = self.tx_redundancy;
+        // A capable peer gets every datagram numbered: parity groups and loss
+        // reports are both counted in ids.
+        let fec = self.peer_fec.load(Ordering::Relaxed);
+        let mut framed = BytesMut::with_capacity(PUNCH_REDUNDANT_HEADER_LEN + payload.len());
+        if redundancy.copies == 1 && !fec {
+            framed.extend_from_slice(PUNCH_MAGIC);
+            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        } else {
+            framed.extend_from_slice(PUNCH_REDUNDANT_MAGIC);
+            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let id = if fec {
+                // Numbered under the sender's lock, so a group's ids are
+                // consecutive.
+                let mut sender = self.fec_tx.lock().unwrap();
+                let id = self.tx_datagram_id.fetch_add(1, Ordering::Relaxed);
+                if sender.push(id, payload, time::Instant::now()) {
+                    self.fec_wake.notify_one();
+                }
+                id
+            } else {
+                self.tx_datagram_id.fetch_add(1, Ordering::Relaxed)
+            };
+            framed.extend_from_slice(&id.to_be_bytes());
+        }
+        framed.extend_from_slice(payload);
+        let first = self.build_data_segment(&framed);
+        // Each copy is its own segment with fresh sequence space, so the path
+        // sees ordinary forward data rather than retransmissions. Spacing the
+        // copies keeps one short loss burst from taking all of them.
+        for copy in 1..redundancy.copies {
+            let segment = self.build_data_segment(&framed);
+            let delay = redundancy.spacing * u32::from(copy);
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) if !delay.is_zero() => {
+                    let tun = self.tun.clone();
+                    runtime.spawn(async move {
+                        time::sleep(delay).await;
+                        let _ = tun.try_send(&segment);
+                    });
+                }
+                _ => {
+                    let _ = self.tun.try_send(&segment);
+                }
             }
-            _ => unreachable!(),
+        }
+        self.tun.try_send(&first).ok().and(Some(()))
+    }
+
+    fn build_data_segment(&self, payload: &[u8]) -> Bytes {
+        let buf = self.build_tcp_packet(TCP_FLAG_ACK, Some(payload));
+        self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
+        buf
+    }
+
+    /// Sends the parity that is due, each shard a segment of its own.
+    /// Returns when the timer has to look again.
+    fn send_due_parity(&self) -> Option<time::Instant> {
+        loop {
+            let timer = self.fec_tx.lock().unwrap().timer(time::Instant::now());
+            match timer {
+                fec::Timer::Idle => return None,
+                fec::Timer::Wait(deadline) => return Some(deadline),
+                fec::Timer::Send(group) => {
+                    for envelope in group.parity_envelopes() {
+                        let _ = self.tun.try_send(&self.build_data_segment(&envelope));
+                    }
+                }
+            }
         }
     }
 
+    /// Starts the task that sends parity on time and logs the FEC counters.
+    /// It holds the socket weakly and ends with it.
+    pub(super) fn spawn_fec_timer(self: &Arc<Self>) -> Option<AbortOnDropHandle<()>> {
+        if !self.captured_handshake {
+            return None;
+        }
+        let socket = Arc::downgrade(self);
+        let wake = self.fec_wake.clone();
+        Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut stats = time::interval_at(
+                time::Instant::now() + fec::STATS_INTERVAL,
+                fec::STATS_INTERVAL,
+            );
+            loop {
+                let Some(deadline) = socket.upgrade().map(|socket| socket.send_due_parity()) else {
+                    return;
+                };
+                let parity = async {
+                    match deadline {
+                        Some(deadline) => time::sleep_until(deadline).await,
+                        None => wake.notified().await,
+                    }
+                };
+                tokio::select! {
+                    _ = parity => {}
+                    _ = stats.tick() => {
+                        if let Some(socket) = socket.upgrade() {
+                            socket.log_fec_stats();
+                        }
+                    }
+                }
+            }
+        })))
+    }
+
+    /// The peer's report of what the wire lost of this socket's datagrams.
+    /// It sets this socket's parity and tells the tunnel pacer how lossy the
+    /// path to the peer is.
+    fn on_loss_report(&self, body: &[u8]) {
+        let (reported, rest) = {
+            let mut sender = self.fec_tx.lock().unwrap();
+            let reported = sender.on_report(body, time::Instant::now());
+            (reported, sender.take_rest())
+        };
+        if let Some(rest) = rest {
+            info!(
+                local_addr = %self.local_addr,
+                remote_addr = %self.remote_addr,
+                rest_secs = rest.as_secs(),
+                "FakeTCP parity rebuilds too little of what the path loses and rests"
+            );
+        }
+        let Some(wire_loss) = reported else {
+            return;
+        };
+        trace!(remote_addr = %self.remote_addr, wire_loss, "FakeTCP peer reported loss");
+        easytier_core::tunnel::pacer::report_path_loss(self.remote_addr, wire_loss);
+    }
+
+    /// One line per interval in which FEC did something.
+    fn log_fec_stats(&self) {
+        let (parity_sent, parity_ratio, reported) = {
+            let mut sender = self.fec_tx.lock().unwrap();
+            let (parity_sent, reported) = sender.take_stats();
+            (parity_sent, sender.ratio(time::Instant::now()), reported)
+        };
+        let (recovered, held, received) = self.fec_rx.lock().unwrap().take_stats();
+        if parity_sent == 0 && recovered == 0 && reported.wire == 0 && received.wire == 0 {
+            return;
+        }
+        info!(
+            local_addr = %self.local_addr,
+            remote_addr = %self.remote_addr,
+            parity_sent,
+            parity_ratio = (parity_ratio * 100.0).round() / 100.0,
+            recovered,
+            held,
+            reported_wire_loss_percent = reported.wire_percent(),
+            reported_residual_loss_percent = reported.residual_percent(),
+            received_wire_loss_percent = received.wire_percent(),
+            received_residual_loss_percent = received.residual_percent(),
+            "FakeTCP FEC"
+        );
+    }
+
     pub fn close(&self) {
-        if self.state.load() != State::Idle {
+        if self.state.swap(State::Idle) == State::Established {
             let buf = self.build_tcp_packet(TCP_FLAG_RST, None);
             let _ = self.tun.try_send(&buf);
-            self.state.store(State::Idle);
         }
+        self.closed.notify_waiters();
     }
 
     /// Attempt to receive a datagram from the other end.
@@ -269,9 +667,42 @@ impl Socket {
             self.remote_addr
         );
         loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
             match self.state.load() {
                 State::Established => {
-                    let Ok(raw_buf) = self.incoming.recv_async().await else {
+                    if let Some(datagram) = self.pending.lock().unwrap().pop_front() {
+                        buf.extend_from_slice(&datagram);
+                        return Some(datagram.len());
+                    }
+                    // Datagrams held behind a gap go on when their wait is
+                    // over, whether or not another segment arrives.
+                    let hold = if self.peer_fec.load(Ordering::Relaxed) {
+                        self.fec_rx.lock().unwrap().hold_deadline()
+                    } else {
+                        None
+                    };
+                    let received = match hold {
+                        None => tokio::select! {
+                            packet = self.incoming.recv_async() => packet,
+                            _ = &mut closed => return None,
+                        },
+                        Some(deadline) => tokio::select! {
+                            packet = self.incoming.recv_async() => packet,
+                            _ = &mut closed => return None,
+                            _ = time::sleep_until(deadline) => {
+                                let mut released = Vec::new();
+                                self.fec_rx
+                                    .lock()
+                                    .unwrap()
+                                    .release(time::Instant::now(), &mut released);
+                                self.pending.lock().unwrap().extend(released);
+                                continue;
+                            }
+                        },
+                    };
+                    let Ok(raw_buf) = received else {
                         info!("Connection {} recv error", self);
                         return None;
                     };
@@ -293,6 +724,125 @@ impl Socket {
                     );
 
                     self.remote_mac.store(Some(src_mac));
+
+                    if self.captured_handshake {
+                        if tcp_packet.rst() || tcp_packet.fin() {
+                            self.state.store(State::Idle);
+                            return None;
+                        }
+                        // Ignore handshake retransmits and decoy ACK/SACK
+                        // feedback. Neither may rewind raw sequence progress
+                        // or generate zero-filled application datagrams.
+                        if tcp_packet.syn() || !tcp_packet.ack() {
+                            continue;
+                        }
+                        let data = tcp_packet.payload();
+                        // A bare ACK can also come from the peer's kernel,
+                        // whose window says nothing about FakeTCP; payload
+                        // comes from FakeTCP alone.
+                        if !data.is_empty() && tcp_packet.window_len() == fec::CAPABLE_WINDOW {
+                            self.peer_fec.store(true, Ordering::Relaxed);
+                        }
+                        let fec = self.peer_fec.load(Ordering::Relaxed);
+                        if envelope_header(data, fec).is_none() {
+                            continue;
+                        }
+                        // GRO/RSC may coalesce consecutive whole raw datagrams.
+                        // Parse exact envelope boundaries, never scan for magic,
+                        // and keep each envelope a separate datagram.
+                        let now = time::Instant::now();
+                        let mut remaining = data;
+                        let mut datagrams = Vec::new();
+                        let mut numbered = false;
+                        while !remaining.is_empty() {
+                            let Some((header, envelope)) = envelope_header(remaining, fec) else {
+                                self.close();
+                                return None;
+                            };
+                            let length =
+                                u32::from_be_bytes(remaining[8..12].try_into().unwrap()) as usize;
+                            let whole = length <= remaining.len() - header;
+                            let id = match envelope {
+                                Envelope::Datagram(id) => id,
+                                Envelope::Parity | Envelope::Report => {
+                                    // A bad FEC envelope costs only itself, or
+                                    // the rest of the segment when its length
+                                    // hides where the next envelope starts.
+                                    if !whole {
+                                        break;
+                                    }
+                                    let body = &remaining[header..header + length];
+                                    if matches!(envelope, Envelope::Parity) {
+                                        self.fec_rx.lock().unwrap().on_parity(
+                                            body,
+                                            &mut self.rx_redundant.lock().unwrap(),
+                                            now,
+                                            &mut datagrams,
+                                        );
+                                    } else {
+                                        self.on_loss_report(body);
+                                    }
+                                    remaining = &remaining[header + length..];
+                                    continue;
+                                }
+                            };
+                            if length == 0 || !whole {
+                                self.close();
+                                return None;
+                            }
+                            let datagram = &remaining[header..header + length];
+                            match id {
+                                Some(id) if fec => {
+                                    numbered = true;
+                                    self.fec_rx.lock().unwrap().on_datagram(
+                                        id,
+                                        datagram,
+                                        &mut self.rx_redundant.lock().unwrap(),
+                                        now,
+                                        &mut datagrams,
+                                    );
+                                }
+                                Some(id) => {
+                                    if self.rx_redundant.lock().unwrap().accept(id) {
+                                        datagrams.push(Bytes::copy_from_slice(datagram));
+                                    }
+                                }
+                                None => datagrams.push(Bytes::copy_from_slice(datagram)),
+                            }
+                            remaining = &remaining[header + length..];
+                        }
+                        let new_ack =
+                            (tcp_packet.seq_number().0 as u32).wrapping_add(data.len() as u32);
+                        let previous = self.ack.load(Ordering::Relaxed);
+                        if (new_ack.wrapping_sub(previous) as i32) > 0 {
+                            self.ack.store(new_ack, Ordering::Relaxed);
+                        }
+                        // Explicit raw ACK progress also works for one-way
+                        // traffic after loss; it never depends on an opposite
+                        // business datagram being sent.
+                        let _ = self
+                            .tun
+                            .try_send(&self.build_tcp_packet(TCP_FLAG_ACK, None));
+                        if numbered {
+                            let report = self
+                                .fec_rx
+                                .lock()
+                                .unwrap()
+                                .report(&self.rx_redundant.lock().unwrap(), now);
+                            if let Some(report) = report {
+                                let _ = self.tun.try_send(&self.build_data_segment(&report));
+                            }
+                        }
+                        let mut datagrams = datagrams.into_iter();
+                        let Some(first) = datagrams.next() else {
+                            // Extra copies already delivered, or FEC envelopes
+                            // that rebuilt nothing.
+                            continue;
+                        };
+                        self.pending.lock().unwrap().extend(datagrams);
+                        buf.extend_from_slice(&first);
+                        return Some(first.len());
+                    }
 
                     if tcp_packet.rst() {
                         info!("Connection {} reset by peer", self);
@@ -387,9 +937,27 @@ impl Socket {
                     }
                 }
 
-                _ => unreachable!(),
+                State::Idle | State::Capturing => return None,
             }
         }
+    }
+
+    pub(super) fn validate_write(&self, length: usize) -> std::io::Result<()> {
+        if self.captured_handshake {
+            if self.state.load() != State::Established || self.incoming.is_disconnected() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "FakeTCP punch socket closed",
+                ));
+            }
+            if length > 65_000 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "FakeTCP punch datagram too large",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -410,7 +978,7 @@ impl Drop for Socket {
             let mut state = self.shared.state.write().unwrap();
             (state.tuples.remove(&tuple).is_some(), state.closed)
         };
-        if !removed {
+        if !removed && !self.captured_handshake {
             if closed {
                 trace!(?tuple, "Fake TCP tuple already removed after stack closed");
             } else {
@@ -420,18 +988,20 @@ impl Drop for Socket {
         // purge cache
         let _ = self.shared.tuples_purge.send(tuple);
 
-        let buf = build_tcp_packet(
-            self.local_mac,
-            self.remote_mac.load().unwrap_or_default(),
-            self.local_addr,
-            self.remote_addr,
-            self.seq.load(Ordering::Relaxed),
-            0,
-            TCP_FLAG_RST,
-            None,
-        );
-        if let Err(e) = self.tun.try_send(&buf) {
-            warn!("Unable to send RST to remote end: {}", e);
+        if !self.captured_handshake || self.state.load() == State::Established {
+            let buf = build_tcp_packet(
+                self.local_mac,
+                self.remote_mac.load().unwrap_or_default(),
+                self.local_addr,
+                self.remote_addr,
+                self.seq.load(Ordering::Relaxed),
+                0,
+                TCP_FLAG_RST,
+                None,
+            );
+            if let Err(e) = self.tun.try_send(&buf) {
+                warn!("Unable to send RST to remote end: {}", e);
+            }
         }
 
         info!("Fake TCP connection to {} closed", self);
@@ -678,6 +1248,28 @@ mod tests {
         assert_eq!(TcpOptionIter::new(&[TCP_OPTION_SACK, 10, 0, 0]).count(), 0);
     }
 
+    #[test]
+    fn redundant_window_accepts_each_id_once_across_wrap() {
+        let mut window = RedundantWindow::default();
+        let start = u32::MAX - 2;
+        assert!(window.accept(start));
+        assert!(!window.accept(start));
+        // Out of order within the window, across the u32 wrap.
+        assert!(window.accept(start.wrapping_add(3)));
+        assert!(window.accept(start.wrapping_add(1)));
+        assert!(!window.accept(start.wrapping_add(1)));
+        assert!(!window.accept(start.wrapping_add(3)));
+        // A jump clears reused slots but leaves recent ids marked.
+        let newest = start.wrapping_add(3 + REDUNDANT_WINDOW - 1);
+        assert!(window.accept(newest));
+        assert!(!window.accept(start.wrapping_add(3)));
+        assert!(window.accept(start.wrapping_add(4)));
+        // Ids a full window behind the newest count as delivered.
+        assert!(!window.accept(start.wrapping_add(2)));
+        assert!(window.accept(newest.wrapping_add(REDUNDANT_WINDOW * 3)));
+        assert!(!window.accept(newest));
+    }
+
     #[derive(Default)]
     struct FailingTun {
         fail: Notify,
@@ -739,5 +1331,25 @@ mod tests {
         assert!(new_socket.is_none());
 
         drop(socket);
+    }
+
+    #[test]
+    fn tx_redundancy_clamps_copies_and_spacing() {
+        assert_eq!(
+            TxRedundancy::clamped(0, time::Duration::from_millis(5)),
+            TxRedundancy::SINGLE
+        );
+        assert_eq!(
+            TxRedundancy::clamped(1, time::Duration::from_millis(5)),
+            TxRedundancy::SINGLE
+        );
+        assert_eq!(
+            TxRedundancy::clamped(2, time::Duration::from_millis(2)),
+            TxRedundancy::new(2, time::Duration::from_millis(2))
+        );
+        assert_eq!(
+            TxRedundancy::clamped(9, time::Duration::from_secs(1)),
+            TxRedundancy::new(MAX_TX_COPIES, time::Duration::from_millis(20))
+        );
     }
 }

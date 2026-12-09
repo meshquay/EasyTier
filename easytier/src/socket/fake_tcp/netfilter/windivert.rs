@@ -2,6 +2,8 @@ use std::cell::UnsafeCell;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
@@ -60,19 +62,19 @@ impl Drop for WinDivertReader {
     }
 }
 
+/// Packets waiting for the send thread; about 0.4 s of 100 Mbps video.
+const SEND_QUEUE_LEN: usize = 4096;
+const SLOW_SEND: Duration = Duration::from_millis(200);
+
 pub struct WinDivertTun {
     recv_queue: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
-    sender: Arc<std::sync::Mutex<WinDivert<layer::NetworkLayer>>>,
+    send_queue: SyncSender<Vec<u8>>,
     reader: Arc<WinDivertReader>,
 }
 
 impl Drop for WinDivertTun {
     fn drop(&mut self) {
-        if let Ok(mut sender) = self.sender.lock()
-            && let Err(e) = sender.close(windivert::CloseAction::Nothing)
-        {
-            tracing::error!("WinDivertSender close failed: {:?}", e);
-        }
+        // Dropping send_queue ends the send thread, which closes its handle.
         if let Err(e) = self.reader.shutdown() {
             tracing::error!("WinDivertReader shutdown failed: {:?}", e);
         }
@@ -81,9 +83,17 @@ impl Drop for WinDivertTun {
 
 impl WinDivertTun {
     pub fn new(src_addr: Option<SocketAddr>, dst_addr: SocketAddr) -> io::Result<Self> {
-        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        Self::with_filter(build_filter(src_addr, dst_addr)?)
+    }
 
-        let filter = build_filter(src_addr, dst_addr)?;
+    /// Punch capture needs both directions of the kernel decoy handshake on
+    /// the fixed local port; the capture loop narrows to the remote peer.
+    pub(in crate::socket::fake_tcp) fn new_punch(local: SocketAddr) -> io::Result<Self> {
+        Self::with_filter(build_punch_filter(local))
+    }
+
+    fn with_filter(filter: String) -> io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::channel(super::DRIVER_QUEUE_LEN);
         tracing::debug!(%filter, "WinDivertTun created with filter");
 
         // Sniff mode: 1 (WINDIVERT_FLAG_SNIFF)
@@ -113,8 +123,16 @@ impl WinDivertTun {
                         }
                         eth_data[14..].copy_from_slice(data);
 
+                        let started = Instant::now();
                         if tx.blocking_send(eth_data).is_err() {
                             break;
+                        }
+                        let waited = started.elapsed();
+                        if waited >= SLOW_SEND {
+                            tracing::warn!(
+                                ?waited,
+                                "WinDivert capture queue was full; the FakeTCP reader stopped draining"
+                            );
                         }
                     }
                     Err(error) => {
@@ -125,18 +143,101 @@ impl WinDivertTun {
             }
         });
 
-        // Sender: non-sniff, empty filter?
-        // Use "false" to avoid capturing anything.
-        // Flags: 0
-        let sender =
+        // Injection handle: filter "false" captures nothing. WinDivertSend blocks
+        // until the stack accepts the packet, so it runs on its own thread and
+        // never on the node's single runtime thread.
+        let mut sender =
             WinDivert::network("false", 0, WinDivertFlags::default()).map_err(io::Error::other)?;
+        let (send_queue, send_rx) = sync_channel::<Vec<u8>>(SEND_QUEUE_LEN);
+        std::thread::Builder::new()
+            .name("windivert-send".into())
+            .spawn(move || {
+                for ip_data in send_rx {
+                    let mut pkt = unsafe { WinDivertPacket::<layer::NetworkLayer>::new(ip_data) };
+                    pkt.address.set_outbound(true);
+                    let started = Instant::now();
+                    if let Err(e) = sender.send(&pkt) {
+                        tracing::warn!("WinDivert send failed: {}", e);
+                    }
+                    let took = started.elapsed();
+                    if took >= SLOW_SEND {
+                        tracing::warn!(?took, "WinDivert send was slow");
+                    }
+                }
+                if let Err(e) = sender.close(windivert::CloseAction::Nothing) {
+                    tracing::error!("WinDivertSender close failed: {:?}", e);
+                }
+            })?;
 
         Ok(Self {
             recv_queue: Mutex::new(rx),
-            sender: Arc::new(std::sync::Mutex::new(sender)),
+            send_queue,
             reader,
         })
     }
+}
+
+/// Drops a punched flow's inbound data and ACK segments before the Windows TCP
+/// stack sees them. The capture handle (priority 0) copies them first; this
+/// handle sits below it. Without it the kernel decoy socket answers every
+/// out-of-window segment with an ACK of its own, about two per video packet.
+/// SYN, FIN and RST still pass, so decoy EOF keeps closing the raw socket.
+pub(crate) struct KernelInboundDrop {
+    handle: std::sync::Mutex<WinDivert<layer::NetworkLayer>>,
+}
+
+impl KernelInboundDrop {
+    pub(crate) fn new(local: SocketAddr, remote: SocketAddr) -> io::Result<Self> {
+        let filter = build_kernel_inbound_filter(local, remote)?;
+        let handle = WinDivert::network(&filter, -1, WinDivertFlags::default().set_drop())
+            .map_err(io::Error::other)?;
+        tracing::info!(%filter, "FakeTCP kernel inbound drop installed");
+        Ok(Self {
+            handle: std::sync::Mutex::new(handle),
+        })
+    }
+}
+
+impl Drop for KernelInboundDrop {
+    fn drop(&mut self) {
+        if let Ok(handle) = self.handle.get_mut()
+            && let Err(e) = handle.close(windivert::CloseAction::Nothing)
+        {
+            tracing::error!("FakeTCP kernel inbound drop close failed: {:?}", e);
+        }
+    }
+}
+
+fn build_kernel_inbound_filter(local: SocketAddr, remote: SocketAddr) -> io::Result<String> {
+    let (src, dst) = match (local, remote) {
+        (SocketAddr::V4(_), SocketAddr::V4(_)) => ("ip.SrcAddr", "ip.DstAddr"),
+        (SocketAddr::V6(_), SocketAddr::V6(_)) => ("ipv6.SrcAddr", "ipv6.DstAddr"),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local/remote addr family mismatch",
+            ));
+        }
+    };
+    Ok(format!(
+        "inbound and tcp and {src} == {} and tcp.SrcPort == {} and {dst} == {} and tcp.DstPort == {} \
+         and tcp.Syn == 0 and tcp.Fin == 0 and tcp.Rst == 0",
+        remote.ip(),
+        remote.port(),
+        local.ip(),
+        local.port()
+    ))
+}
+
+fn build_punch_filter(local: SocketAddr) -> String {
+    let (src, dst) = match local {
+        SocketAddr::V4(_) => ("ip.SrcAddr", "ip.DstAddr"),
+        SocketAddr::V6(_) => ("ipv6.SrcAddr", "ipv6.DstAddr"),
+    };
+    let (ip, port) = (local.ip(), local.port());
+    format!(
+        "tcp and (({src} == {ip} and tcp.SrcPort == {port}) or ({dst} == {ip} and tcp.DstPort == {port}))"
+    )
 }
 
 fn build_filter(src_addr: Option<SocketAddr>, dst_addr: SocketAddr) -> io::Result<String> {
@@ -203,20 +304,17 @@ impl stack::Tun for WinDivertTun {
                 "Packet too short",
             ));
         }
-        let ip_data = &packet[14..];
-
-        let Ok(sender) = self.sender.try_lock() else {
-            return Err(std::io::Error::other("WinDivert sender lock failed"));
-        };
-
-        let mut pkt = unsafe { WinDivertPacket::<layer::NetworkLayer>::new(ip_data.to_vec()) };
-        pkt.address.set_outbound(true);
-
-        sender
-            .send(&pkt)
-            .map_err(|e| std::io::Error::other(format!("WinDivert send failed: {}", e)))?;
-
-        Ok(())
+        match self.send_queue.try_send(packet[14..].to_vec()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "WinDivert send queue full",
+            )),
+            Err(TrySendError::Disconnected(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WinDivert send thread exited",
+            )),
+        }
     }
 
     fn driver_type(&self) -> &'static str {

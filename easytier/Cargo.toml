@@ -155,7 +155,6 @@ socket2 = { version = "0.6.5", features = ["all"] }
 rand.workspace = true
 
 serde = { workspace = true, features = ["derive"] }
-pnet_datalink = { version = "0.35.0", optional = true }
 smoltcp = { workspace = true, optional = true, features = [
     "std",
     "medium-ethernet",
@@ -270,6 +269,9 @@ windows-service = "0.8.1"
 winapi = { workspace = true, features = ["impl-default"] }
 
 [target.'cfg(not(windows))'.dependencies]
+# Linux/macOS fallback capture driver. Windows uses WinDivert only, so the
+# Windows build carries no Npcap (Packet.dll) dependency.
+pnet_datalink = { version = "0.35.0", optional = true }
 jemallocator = { package = "tikv-jemallocator", version = "0.7.0", optional = true, features = [
     "unprefixed_malloc_on_supported_platforms",
 ] }

@@ -182,9 +182,11 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
 
 #[derive(Debug)]
 pub struct RuntimeTcpListener {
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     purpose: TcpListenPurpose,
     need_protect: bool,
+    #[cfg(feature = "faketcp")]
+    fake_tcp: Option<crate::socket::fake_tcp::punch::PunchListener>,
 }
 
 #[async_trait::async_trait]
@@ -192,11 +194,20 @@ impl VirtualTcpListener for RuntimeTcpListener {
     type Socket = RuntimeTcpSocket;
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        #[cfg(feature = "faketcp")]
+        if let Some(listener) = &self.fake_tcp {
+            return listener.local_addr();
+        }
+        self.listener.as_ref().unwrap().local_addr()
     }
 
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
-        let (stream, addr) = self.listener.accept().await?;
+        #[cfg(feature = "faketcp")]
+        if let Some(listener) = &self.fake_tcp {
+            let (socket, addr) = listener.accept().await?;
+            return Ok((RuntimeTcpSocket::from_fake_tcp(socket), addr));
+        }
+        let (stream, addr) = self.listener.as_ref().unwrap().accept().await?;
         protect_native_socket(&SockRef::from(&stream), self.need_protect).await?;
         if self.purpose == TcpListenPurpose::ProxyNat {
             prepare_proxy_tcp_socket(&stream)?;
@@ -253,9 +264,24 @@ pub(crate) async fn create_tcp_socket(
     remote_addr: SocketAddr,
     bind_options: &TcpBindOptions,
 ) -> Result<TcpSocket, TunnelError> {
-    if must_bind_before_connect(bind_options) {
-        return bind_tcp_socket(remote_addr, bind_options).await;
+    let socket = if must_bind_before_connect(bind_options) {
+        bind_tcp_socket(remote_addr, bind_options).await?
+    } else {
+        new_tcp_socket(remote_addr, bind_options).await?
+    };
+    if bind_options.need_protect {
+        crate::socket_protector::bypass_default_route_tunnel(
+            SockRef::from(&socket),
+            Some(remote_addr.ip()),
+        );
     }
+    Ok(socket)
+}
+
+async fn new_tcp_socket(
+    remote_addr: SocketAddr,
+    bind_options: &TcpBindOptions,
+) -> Result<TcpSocket, TunnelError> {
     // A network namespace is a thread property, but the socket retains its
     // namespace after creation. Never keep the guard across connect().await.
     let socket =
@@ -273,6 +299,46 @@ pub(crate) async fn create_tcp_socket(
         })?;
     protect_native_socket(&SockRef::from(&socket), bind_options.need_protect).await?;
     Ok(socket)
+}
+
+/// Time the spray sockets stay open so every SYN leaves before they are dropped.
+const SPRAY_HOLD: Duration = Duration::from_millis(200);
+
+/// One SYN from `local` to each target, sent with `ttl` when given. The sockets are dropped in
+/// SYN-SENT, which emits nothing, so the kernel keeps no state that could answer a later inbound
+/// SYN in place of the listener bound to `local` afterwards.
+pub(crate) fn spray_syn(
+    local: SocketAddr,
+    targets: &[SocketAddr],
+    ttl: Option<u32>,
+) -> io::Result<usize> {
+    let mut sockets = Vec::with_capacity(targets.len());
+    for target in targets {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(local),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_reuse_address(true)?;
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+        if let Some(ttl) = ttl {
+            socket.set_ttl_v4(ttl)?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&local.into())?;
+        match socket.connect(&(*target).into()) {
+            Ok(()) => {}
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(nix::libc::EINPROGRESS) => {}
+            #[cfg(windows)]
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        sockets.push(socket);
+    }
+    std::thread::sleep(SPRAY_HOLD);
+    Ok(sockets.len())
 }
 
 fn must_bind_before_connect(bind_options: &TcpBindOptions) -> bool {
@@ -299,6 +365,28 @@ pub(crate) async fn bind_tcp_listener(
     options: TcpListenOptions,
 ) -> Result<RuntimeTcpListener, TunnelError> {
     let purpose = options.purpose;
+    if purpose == TcpListenPurpose::FakeTcpHolePunch {
+        #[cfg(feature = "faketcp")]
+        {
+            let listener = crate::socket::fake_tcp::punch::PunchListener::bind(options.bind)
+                .await
+                .map_err(|error| TunnelError::InternalError(error.to_string()))?;
+            return Ok(RuntimeTcpListener {
+                listener: None,
+                purpose,
+                need_protect: false,
+                fake_tcp: Some(listener),
+            });
+        }
+        #[cfg(not(feature = "faketcp"))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTCP socket support is disabled",
+            )
+            .into());
+        }
+    }
     let mut bind_options = options.bind;
     let addr = bind_options.local_addr.ok_or_else(|| {
         TunnelError::InvalidAddr("tcp listener requires a local bind address".to_owned())
@@ -308,9 +396,11 @@ pub(crate) async fn bind_tcp_listener(
     }
     let listener = create_tcp_socket(addr, &bind_options).await?.listen(1024)?;
     Ok(RuntimeTcpListener {
-        listener,
+        listener: Some(listener),
         purpose,
         need_protect: bind_options.need_protect,
+        #[cfg(feature = "faketcp")]
+        fake_tcp: None,
     })
 }
 
@@ -319,6 +409,16 @@ pub(crate) async fn connect_tcp(
 ) -> Result<RuntimeTcpSocket, TunnelError> {
     let remote_addr = options.remote_addr;
     let purpose = options.purpose;
+    if matches!(
+        purpose,
+        TcpSocketPurpose::FakeTcp | TcpSocketPurpose::FakeTcpHolePunch
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "FakeTCP requires the native raw socket dispatch",
+        )
+        .into());
+    }
     let bind_options = options.bind;
 
     let socket = create_tcp_socket(remote_addr, &bind_options).await?;

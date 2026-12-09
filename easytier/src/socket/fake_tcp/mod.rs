@@ -1,6 +1,12 @@
+mod fec;
 mod netfilter;
 mod packet;
+pub(crate) mod punch;
+#[cfg(test)]
+mod replay;
 mod stack;
+
+pub use self::stack::set_tx_redundancy;
 
 use bytes::BytesMut;
 use network_interface::NetworkInterfaceConfig;
@@ -17,7 +23,7 @@ use tokio::{
 };
 
 use easytier_core::{
-    socket::tcp::VirtualTcpSocket,
+    socket::tcp::{TcpConnectOptions, VirtualTcpSocket},
     tunnel::{IpVersion, TunnelError},
 };
 
@@ -234,6 +240,7 @@ pub(crate) struct FakeTcpSocket {
     socket: Arc<stack::Socket>,
     read_state: FakeTcpReadState,
     transport_label: String,
+    _fec_timer: Option<AbortOnDropHandle<()>>,
     _lifetime_guard: Box<dyn Send + Sync>,
 }
 
@@ -242,8 +249,10 @@ impl FakeTcpSocket {
     where
         T: Send + Sync + 'static,
     {
+        let socket = Arc::new(socket);
         Self {
-            socket: Arc::new(socket),
+            _fec_timer: socket.spawn_fec_timer(),
+            socket,
             read_state: FakeTcpReadState::Buffered(BytesMut::new()),
             transport_label,
             _lifetime_guard: Box::new(lifetime_guard),
@@ -299,6 +308,7 @@ impl AsyncWrite for FakeTcpSocket {
         _context: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.socket.validate_write(buffer.len())?;
         if self.socket.try_send(buffer).is_none() {
             // Preserve FakeTCP's existing lossy send behavior. A temporary
             // driver lock conflict is indistinguishable from a closed stack
@@ -408,6 +418,12 @@ impl easytier_core::socket::SocketListener for FakeTcpSocketListener {
 }
 
 fn get_local_ip_for_destination(destination: IpAddr) -> Option<IpAddr> {
+    // A VPN or proxy TUN owning the default route would otherwise become the
+    // capture interface; the OS socket of this flow is pinned to the uplink.
+    #[cfg(target_os = "macos")]
+    if let Some(source) = crate::arch::macos::uplink_source_towards(destination) {
+        return Some(source);
+    }
     // 使用一个不可路由的、私有的、或回环地址创建一个临时的 socket，让内核自动选择源接口。
     // 对于 IPv4，使用 0.0.0.0; 对于 IPv6，使用 ::
     let bind_addr = if destination.is_ipv4() {
@@ -427,32 +443,50 @@ fn get_local_ip_for_destination(destination: IpAddr) -> Option<IpAddr> {
 }
 
 async fn connect_socket_with_cache(
-    remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
+    options: TcpConnectOptions,
     ip_to_if_name: &IpToIfNameCache,
-    net_ns: NetNS,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    let (local_addr, interface_name, mac, os_socket) = net_ns.run(|| {
-        let local_ip = get_local_ip_for_destination(remote_addr.ip())
-            .ok_or(TunnelError::InternalError("Failed to get local ip".into()))?;
-
-        let os_socket = tokio::net::TcpSocket::new_v4()?;
-        // SO_MARK applies only to the kernel-visible "decoy" socket below.
-        // The actual FakeTCP payload travels via crafted segments written
-        // straight to the TUN device, which the kernel doesn't tag with
-        // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
-        // TUN device's traffic with a separate nftables/iptables rule.
-        crate::tunnel::common::apply_socket_mark(&socket2::SockRef::from(&os_socket), socket_mark)?;
-        os_socket.bind("0.0.0.0:0".parse().unwrap())?;
-        let local_addr = SocketAddr::new(local_ip, os_socket.local_addr()?.port());
-
+    let remote_addr = options.remote_addr;
+    let mut bind = options.bind;
+    let net_ns = NetNS::from_socket_context(&bind.context);
+    // Preserve every native bind option. Ordinary FakeTCP still chooses an
+    // ephemeral port only when no local address was requested.
+    if bind.local_addr.is_none() {
+        bind.local_addr = Some(SocketAddr::new(
+            if remote_addr.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            },
+            0,
+        ));
+    }
+    let os_socket = crate::socket::tcp::create_tcp_socket(remote_addr, &bind).await?;
+    let bound = os_socket.local_addr()?;
+    let (local_addr, interface_name, mac) = net_ns.run(|| {
+        let local_ip = if bound.ip().is_unspecified() {
+            get_local_ip_for_destination(remote_addr.ip())
+                .ok_or(TunnelError::InternalError("Failed to get local ip".into()))?
+        } else {
+            bound.ip()
+        };
+        let local_addr = SocketAddr::new(local_ip, bound.port());
         let (interface_name, mac) =
             ip_to_if_name
                 .get_ifname(&local_ip)
                 .ok_or(TunnelError::InternalError(
                     "Failed to get interface name".into(),
                 ))?;
-        Ok::<_, TunnelError>((local_addr, interface_name, mac, os_socket))
+        if bind
+            .bind_device
+            .as_ref()
+            .is_some_and(|name| !name.is_empty() && *name != interface_name)
+        {
+            return Err(TunnelError::InvalidAddr(
+                "FakeTCP source does not match the requested interface".into(),
+            ));
+        }
+        Ok::<_, TunnelError>((local_addr, interface_name, mac))
     })?;
 
     let tun = create_tun_off_runtime(interface_name, Some(remote_addr), local_addr, net_ns).await?;
@@ -487,11 +521,9 @@ async fn connect_socket_with_cache(
 }
 
 pub(crate) async fn connect_socket(
-    remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
-    net_ns: NetNS,
+    options: TcpConnectOptions,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    connect_socket_with_cache(remote_addr, socket_mark, &IpToIfNameCache::new(), net_ns).await
+    connect_socket_with_cache(options, &IpToIfNameCache::new()).await
 }
 
 #[cfg(test)]
@@ -525,10 +557,11 @@ mod tests {
                 socket.write_all(b"pong").await.unwrap();
             });
 
-            let mut socket =
-                connect_socket("127.0.0.1:31011".parse().unwrap(), None, NetNS::new(None))
-                    .await
-                    .unwrap();
+            let mut socket = connect_socket(TcpConnectOptions::direct_connect(
+                "127.0.0.1:31011".parse().unwrap(),
+            ))
+            .await
+            .unwrap();
             server_ready_rx.await.unwrap();
             socket.write_all(b"ping").await.unwrap();
             let mut response = [0; 4];

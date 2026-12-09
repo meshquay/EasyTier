@@ -57,25 +57,59 @@ pub(crate) fn native_host_runtime() -> Arc<NativeHostRuntime> {
 impl VirtualTcpSocketFactory for NativeHostRuntime {
     type Socket = RuntimeTcpSocket;
 
+    fn supports_faketcp_hole_punch(&self) -> bool {
+        #[cfg(feature = "faketcp")]
+        {
+            crate::socket::fake_tcp::punch::supported()
+        }
+        #[cfg(not(feature = "faketcp"))]
+        {
+            false
+        }
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         #[cfg(feature = "faketcp")]
-        if options.purpose == TcpSocketPurpose::FakeTcp {
-            let remote_addr = options.remote_addr;
-            let socket_mark = options.bind.context.socket_mark;
-            let net_ns = NetNS::from_socket_context(&options.bind.context);
-            let socket =
-                crate::socket::fake_tcp::connect_socket(remote_addr, socket_mark, net_ns).await?;
+        if matches!(
+            options.purpose,
+            TcpSocketPurpose::FakeTcp | TcpSocketPurpose::FakeTcpHolePunch
+        ) {
+            let socket = if options.purpose == TcpSocketPurpose::FakeTcpHolePunch {
+                crate::socket::fake_tcp::punch::connect(options).await?
+            } else {
+                crate::socket::fake_tcp::connect_socket(options).await?
+            };
             return Ok(RuntimeTcpSocket::from_fake_tcp(socket));
         }
 
         #[cfg(not(feature = "faketcp"))]
-        if options.purpose == TcpSocketPurpose::FakeTcp {
+        if matches!(
+            options.purpose,
+            TcpSocketPurpose::FakeTcp | TcpSocketPurpose::FakeTcpHolePunch
+        ) {
             anyhow::bail!("FakeTCP socket support is disabled")
         }
 
         crate::socket::tcp::connect_tcp(options)
             .await
             .map_err(anyhow::Error::from)
+    }
+
+    /// `EASYTIER_FAKETCP_PUNCH_SPRAY_TTL` caps the SYNs' hop count, so they pass every NAT in
+    /// front of this host and expire before they reach the peer's network.
+    async fn spray_tcp_syn(
+        &self,
+        local: SocketAddr,
+        targets: Vec<SocketAddr>,
+    ) -> anyhow::Result<usize> {
+        let ttl = std::env::var("EASYTIER_FAKETCP_PUNCH_SPRAY_TTL")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|ttl| (1..=255).contains(ttl));
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::socket::tcp::spray_syn(local, &targets, ttl)
+        })
+        .await??)
     }
 }
 

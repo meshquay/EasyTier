@@ -313,6 +313,53 @@ fn build_tcp_filter(
     b.finish()
 }
 
+// The punch journal needs both kernel SYNs. Filter by protocol and the fixed
+// local port in either direction, then validate full addresses in the reader.
+fn build_punch_filter(local: SocketAddr) -> io::Result<Vec<libc::sock_filter>> {
+    let mut b = BpfBuilder::new();
+    let accept = b.new_label();
+    let reject = b.new_label();
+    let protocol_ok = b.new_label();
+    let check_destination = b.new_label();
+    let version_ok = b.new_label();
+    b.push(stmt(BPF_LD | BPF_B | BPF_ABS, 0));
+    b.push(stmt(0x04 | 0x50, 0xf0)); // BPF_ALU | BPF_AND | BPF_K
+    b.push_jeq(
+        if local.is_ipv4() { 0x40 } else { 0x60 },
+        version_ok,
+        reject,
+    );
+    b.set_label(version_ok);
+    b.push(stmt(
+        BPF_LD | BPF_B | BPF_ABS,
+        if local.is_ipv4() { 9 } else { 6 },
+    ));
+    b.push_jeq(IPPROTO_TCP_U32, protocol_ok, reject);
+    b.set_label(protocol_ok);
+    if local.is_ipv4() {
+        let fragment_ok = b.new_label();
+        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, 6));
+        b.push_jset(IPV4_FRAGMENT_OFFSET_MASK, reject, fragment_ok);
+        b.set_label(fragment_ok);
+        b.push(stmt(BPF_LDX | BPF_B | BPF_MSH, 0));
+        b.push(stmt(BPF_LD | BPF_H | BPF_IND, 0));
+    } else {
+        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, 40));
+    }
+    b.push_jeq(local.port() as u32, accept, check_destination);
+    b.set_label(check_destination);
+    b.push(stmt(
+        BPF_LD | BPF_H | if local.is_ipv4() { BPF_IND } else { BPF_ABS },
+        if local.is_ipv4() { 2 } else { 42 },
+    ));
+    b.push_jeq(local.port() as u32, accept, reject);
+    b.set_label(accept);
+    b.push(stmt(BPF_RET | BPF_K, 0xffff));
+    b.set_label(reject);
+    b.push(stmt(BPF_RET | BPF_K, 0));
+    b.finish()
+}
+
 fn ether_type_for_ip(packet: &[u8]) -> io::Result<u16> {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => Ok(ETHERTYPE_IPV4),
@@ -406,6 +453,23 @@ impl LinuxBpfTun {
         src_addr: Option<SocketAddr>,
         dst_addr: SocketAddr,
     ) -> io::Result<Self> {
+        Self::new_with_mode(interface_name, src_addr, dst_addr, false)
+    }
+
+    pub(super) fn new_punch(
+        interface_name: &str,
+        remote: Option<SocketAddr>,
+        local: SocketAddr,
+    ) -> io::Result<Self> {
+        Self::new_with_mode(interface_name, remote, local, true)
+    }
+
+    fn new_with_mode(
+        interface_name: &str,
+        src_addr: Option<SocketAddr>,
+        dst_addr: SocketAddr,
+        punch: bool,
+    ) -> io::Result<Self> {
         let c_ifname = CString::new(interface_name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
         let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) as i32 };
@@ -416,9 +480,15 @@ impl LinuxBpfTun {
             ));
         }
 
-        let protocol = match dst_addr {
-            SocketAddr::V4(_) => ETHERTYPE_IPV4,
-            SocketAddr::V6(_) => ETHERTYPE_IPV6,
+        // dev_queue_xmit_nit sends outgoing packets only to ETH_P_ALL taps.
+        // IP-specific sockets are insufficient to capture the kernel SYN ISN.
+        let protocol = if punch {
+            0x0003
+        } else {
+            match dst_addr {
+                SocketAddr::V4(_) => ETHERTYPE_IPV4,
+                SocketAddr::V6(_) => ETHERTYPE_IPV6,
+            }
         };
         let proto = protocol.to_be() as i32;
         let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, proto) };
@@ -445,7 +515,11 @@ impl LinuxBpfTun {
 
         let actual_rcvbuf = set_socket_rcvbuf(fd.as_ref().as_raw_fd(), DEFAULT_RCVBUF_BYTES)?;
 
-        let filter = build_tcp_filter(src_addr, dst_addr)?;
+        let filter = if punch {
+            build_punch_filter(dst_addr)?
+        } else {
+            build_tcp_filter(src_addr, dst_addr)?
+        };
         let mut prog = libc::sock_fprog {
             len: filter
                 .len()
@@ -481,7 +555,7 @@ impl LinuxBpfTun {
         };
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(super::DRIVER_QUEUE_LEN);
         let stop_clone = stop.clone();
         let read_fd = fd.as_ref().as_raw_fd();
         let fd_guard = fd.clone();

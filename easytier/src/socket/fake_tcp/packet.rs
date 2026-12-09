@@ -74,6 +74,33 @@ pub fn build_tcp_packet(
     flags: u8,
     payload: Option<&[u8]>,
 ) -> Bytes {
+    build_tcp_packet_with_window(
+        src_mac,
+        dst_mac,
+        local_addr,
+        remote_addr,
+        seq,
+        ack,
+        flags,
+        0xffff,
+        payload,
+    )
+}
+
+/// FakeTCP has no flow control, so the window field is free to carry a
+/// capability of the sender.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_packet_with_window(
+    src_mac: MacAddr,
+    dst_mac: MacAddr,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: Option<&[u8]>,
+) -> Bytes {
     let ip_header_len = match local_addr {
         SocketAddr::V4(_) => IPV4_HEADER_LEN,
         SocketAddr::V6(_) => IPV6_HEADER_LEN,
@@ -90,7 +117,7 @@ pub fn build_tcp_packet(
     assert_eq!(0, buf.len());
 
     let mut tcp = TcpPacket::new_unchecked(&mut tcp_buf);
-    tcp.set_window_len(0xffff);
+    tcp.set_window_len(window);
     tcp.set_src_port(local_addr.port());
     tcp.set_dst_port(remote_addr.port());
     tcp.set_seq_number(TcpSeqNumber(seq as i32));

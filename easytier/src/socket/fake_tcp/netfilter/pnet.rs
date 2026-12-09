@@ -270,7 +270,7 @@ impl PnetTun {
     pub fn new(interface_name: &str, filter: PacketFilter) -> io::Result<Self> {
         tracing::debug!(interface_name, "Creating new PnetTun");
         let worker = get_or_create_worker(interface_name)?;
-        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(super::DRIVER_QUEUE_LEN);
         let id = worker.subscribe(filter, tx);
 
         Ok(Self {
