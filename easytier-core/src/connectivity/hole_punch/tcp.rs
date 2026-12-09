@@ -5239,6 +5239,11 @@ mod tests {
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             true
         }
+        // Callers advertise FakeTCP in their route info, so the H1 refusals
+        // are exercised on FakeTCP rounds as well as plain TCP ones.
+        async fn peer_supports_faketcp_punch(&self, _: PeerId) -> bool {
+            true
+        }
         fn rpc_stub(
             &self,
             _: PeerId,
