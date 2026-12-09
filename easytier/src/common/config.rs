@@ -195,6 +195,68 @@ level = 123
         assert!(error.contains("dhcp = \"yes\""));
     }
 
+    /// Giga fe51070: a config file with only a secure-mode private key gets
+    /// the matching public key when it is loaded, and a mismatched pair is
+    /// rejected with the file named in the error.
+    #[tokio::test]
+    async fn config_file_derives_secure_mode_public_key() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+        let private_key = x25519_dalek::StaticSecret::from([9_u8; 32]);
+        let expected_public_key = x25519_dalek::PublicKey::from(&private_key);
+        let mut file = NamedTempFile::new().unwrap();
+        write!(
+            file,
+            r#"
+instance_name = "secure-mode-file-test"
+
+[network_identity]
+network_name = "secure-mode-file-test"
+network_secret = "test-secret"
+
+[secure_mode]
+enabled = true
+local_private_key = "{}"
+"#,
+            BASE64_STANDARD.encode(private_key.as_bytes())
+        )
+        .unwrap();
+
+        let (config, _) = load_config_from_file(&file.path().to_path_buf(), None, true)
+            .await
+            .unwrap();
+        let secure_mode = config.get_secure_mode().unwrap();
+        assert_eq!(
+            secure_mode.local_public_key.as_deref(),
+            Some(
+                BASE64_STANDARD
+                    .encode(expected_public_key.as_bytes())
+                    .as_str()
+            )
+        );
+
+        let other_public_key =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([8_u8; 32]));
+        writeln!(
+            file,
+            "local_public_key = \"{}\"",
+            BASE64_STANDARD.encode(other_public_key.as_bytes())
+        )
+        .unwrap();
+        let error = load_config_from_file(&file.path().to_path_buf(), None, true)
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("does not match generated public key"),
+            "{error}"
+        );
+        assert!(
+            error.contains(file.path().to_string_lossy().as_ref()),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn file_adapter_keeps_os_metadata_outside_core_config() {
         let mut file = NamedTempFile::new().unwrap();

@@ -767,6 +767,26 @@ mod tests {
         );
     }
 
+    /// Giga fe51070: a configured public key that does not belong to the
+    /// private key is rejected (2.6.3 compared the key with itself).
+    #[test]
+    fn secure_mode_rejects_mismatched_public_key() {
+        let private_key = StaticSecret::from([7_u8; 32]);
+        let other_public_key = PublicKey::from(&StaticSecret::from([8_u8; 32]));
+        let error = normalize_secure_mode_config(common_pb::SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(other_public_key.as_bytes())),
+        })
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not match generated public key")
+        );
+    }
+
     #[test]
     fn disabled_secure_mode_does_not_validate_keys() {
         let config = common_pb::SecureModeConfig {
