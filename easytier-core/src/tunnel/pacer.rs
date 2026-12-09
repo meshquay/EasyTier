@@ -111,7 +111,25 @@ impl LossBoard {
     }
 }
 
+#[cfg(not(test))]
 static LOSS_BOARD: Mutex<LossBoard> = Mutex::new(LossBoard::new());
+
+// Tests run side by side, each on its own thread and paused clock. A report
+// on one test's clock would otherwise drop another test's reports as stale.
+#[cfg(test)]
+thread_local! {
+    static LOSS_BOARD: Mutex<LossBoard> = const { Mutex::new(LossBoard::new()) };
+}
+
+#[cfg(not(test))]
+fn with_loss_board<R>(f: impl FnOnce(&mut LossBoard) -> R) -> R {
+    f(&mut LOSS_BOARD.lock().unwrap())
+}
+
+#[cfg(test)]
+fn with_loss_board<R>(f: impl FnOnce(&mut LossBoard) -> R) -> R {
+    LOSS_BOARD.with(|board| f(&mut board.lock().unwrap()))
+}
 
 static PACING_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -132,15 +150,12 @@ pub(super) fn pacing_enabled() -> bool {
 /// `remote`, as a fraction from 0.0 to 1.0. Tunnels sending to that address
 /// pace their bursts while the path keeps reporting loss.
 pub fn report_path_loss(remote: SocketAddr, loss: f32) {
-    LOSS_BOARD
-        .lock()
-        .unwrap()
-        .report(remote, loss, Instant::now());
+    with_loss_board(|board| board.report(remote, loss, Instant::now()));
 }
 
 /// Loss last reported for the path to `remote`, unless that report is stale.
 pub(super) fn path_loss(remote: SocketAddr, now: Instant) -> Option<f32> {
-    LOSS_BOARD.lock().unwrap().loss(remote, now)
+    with_loss_board(|board| board.loss(remote, now))
 }
 
 fn bits_per_second(bytes: u64, over: Duration) -> u64 {
@@ -904,6 +919,23 @@ mod tests {
         board.report(second, 0.01, stale);
         assert_eq!(board.0.len(), 1);
         assert_eq!(board.loss(second, stale), Some(0.01));
+    }
+
+    #[test]
+    fn a_report_on_another_test_thread_leaves_this_threads_board_alone() {
+        let start = Instant::now();
+        let remote: SocketAddr = "203.0.113.3:11010".parse().unwrap();
+        report_path_loss(remote, 0.05);
+        // Another test, on a clock that ran far ahead, reports a path of its
+        // own. It neither sees this report nor drops it as stale.
+        std::thread::spawn(move || {
+            let later = start + LOSS_REPORT_TTL * 10;
+            with_loss_board(|board| board.report("203.0.113.4:11010".parse().unwrap(), 0.1, later));
+            assert_eq!(path_loss(remote, start), None);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(path_loss(remote, start), Some(0.05));
     }
 
     #[test]
