@@ -16,7 +16,11 @@ use crate::{
     config::PeerId,
     foundation::time::{Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    peers::{
+        conn::peer_conn_liveness::PeerConnLiveness,
+        context::{ArcPeerContext, PeerEvent},
+        error::Error,
+    },
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -281,6 +285,7 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
+        let mut confirmed = false;
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -302,6 +307,11 @@ impl PeerConnPinger {
                 // queued packet. Only a matching Pong supplies an RTT sample.
                 if let PingResponse::Pong(lat) = response {
                     self.latency_stats.record_latency(*lat as u32);
+                    if !confirmed {
+                        confirmed = true;
+                        self.context
+                            .issue_event(PeerEvent::PeerConnConfirmed(self.peer_id));
+                    }
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
