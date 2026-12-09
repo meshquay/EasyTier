@@ -142,11 +142,26 @@ pub fn normalize_secure_mode_config(
     Ok(config)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkIdentity {
     pub network_name: String,
     pub network_secret: Option<String>,
     pub network_secret_digest: Option<NetworkSecretDigest>,
+}
+
+// Peers log their network identity; the secret and its digest stay out.
+impl std::fmt::Debug for NetworkIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |present: bool| present.then_some(REDACTED_SECRET);
+        f.debug_struct("NetworkIdentity")
+            .field("network_name", &self.network_name)
+            .field("network_secret", &redacted(self.network_secret.is_some()))
+            .field(
+                "network_secret_digest",
+                &redacted(self.network_secret_digest.is_some()),
+            )
+            .finish()
+    }
 }
 
 impl NetworkIdentity {
@@ -784,6 +799,23 @@ mod tests {
             error
                 .to_string()
                 .contains("does not match generated public key")
+        );
+    }
+
+    #[test]
+    fn network_identity_debug_never_shows_the_secret_or_its_digest() {
+        let identity = NetworkIdentity::new("net".to_owned(), "super-secret".to_owned());
+        let digest = identity.network_secret_digest.unwrap();
+        let debug = format!("{identity:?}");
+
+        assert!(debug.contains("\"net\""));
+        assert!(!debug.contains("super-secret"));
+        let digest_list = format!("{digest:?}");
+        assert!(!debug.contains(&digest_list[1..digest_list.len() - 1]));
+        assert_eq!(
+            format!("{:?}", NetworkIdentity::new_credential("net".to_owned())),
+            "NetworkIdentity { network_name: \"net\", network_secret: None, \
+             network_secret_digest: None }"
         );
     }
 
