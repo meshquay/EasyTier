@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     HolePunchRpcRegistry, HolePunchTunnelSink,
-    tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
+    tcp::{FakeTcpPunchOptions, TcpHolePunchPeerSource, TcpPunchCandidate},
     udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
 };
 
@@ -147,6 +147,10 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
 
     fn faketcp_hole_punching_enabled(&self) -> bool {
         PeerManagerCore::faketcp_hole_punching_enabled(self)
+    }
+
+    fn faketcp_punch_options(&self) -> FakeTcpPunchOptions {
+        PeerManagerCore::faketcp_punch_options(self)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
