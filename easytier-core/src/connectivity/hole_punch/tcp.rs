@@ -68,6 +68,11 @@ pub struct TcpPunchCandidate {
     pub peer_id: PeerId,
     pub tcp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
+    /// Giga: the peer advertises FakeTCP punching (the top-level
+    /// `RoutePeerInfo::supports_faketcp_punch`). A peer without it, such as
+    /// every client on the 2.6.3 core, gets the punching it had before
+    /// FakeTCP: UDP at once and ordinary TCP.
+    pub supports_faketcp_punch: bool,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
 }
@@ -133,6 +138,17 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     /// node (the direct-TCP entitlement; see `PeerManagerCore::
     /// check_direct_tcp_entitlement`).
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool;
+
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`), for example for a
+    /// responder checking its caller. By default the peer's candidate entry
+    /// answers, so a peer missing from `candidates` reads false.
+    async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        self.candidates()
+            .await
+            .iter()
+            .any(|candidate| candidate.peer_id == peer_id && candidate.supports_faketcp_punch)
+    }
 
     fn rpc_stub(
         &self,
@@ -1357,22 +1373,25 @@ where
     }
 
     /// The mode this node offers the peer for a round, and whether the round sprays.
-    // TODO(WP3b): PeerFeatureFlag capability bit. Every peer is offered
-    // FakeTCP version 1 today and an older peer answers with plain TCP; WP3b
-    // offers FakeTCP only to a peer whose feature flag carries the bit.
+    /// FakeTCP is offered only to a peer that advertises `supports_faketcp_punch`;
+    /// any other peer (every client on the 2.6.3 core) gets an ordinary TCP round.
     async fn offered_round(&self, dst_peer_id: PeerId) -> (PunchMode, bool) {
-        let offered_mode = PunchMode::negotiate(
-            self.peer_source.faketcp_hole_punching_enabled(),
-            self.host.supports_faketcp_hole_punch(),
-            Some(FAKETCP_HOLE_PUNCH_VERSION),
-        );
-        let peer_symmetric = self
+        let peer = self
             .peer_source
             .candidates()
             .await
             .into_iter()
-            .find(|candidate| candidate.peer_id == dst_peer_id)
-            .is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
+            .find(|candidate| candidate.peer_id == dst_peer_id);
+        let peer_capable = peer
+            .as_ref()
+            .is_some_and(|candidate| candidate.supports_faketcp_punch);
+        let offered_mode = PunchMode::negotiate(
+            self.peer_source.faketcp_hole_punching_enabled() && peer_capable,
+            self.host.supports_faketcp_hole_punch(),
+            Some(FAKETCP_HOLE_PUNCH_VERSION),
+        );
+        let peer_symmetric =
+            peer.is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
         (
             offered_mode,
             offered_mode == PunchMode::FakeTcp
@@ -2388,13 +2407,22 @@ mod tests {
             Arc::new(ExternalTaskSignal::new())
         }
         async fn candidates(&self) -> Vec<TcpPunchCandidate> {
-            vec![TcpPunchCandidate {
-                peer_id: 2,
-                tcp_nat_type: self.peer_nat_type,
-                feature_flag: None,
-                has_direct_connection: false,
-                has_recent_traffic: true,
-            }]
+            // Peer 2, and 4242, the extra-punch test's peer of its own: FakeTCP
+            // is offered only to a peer with route info that carries the bit.
+            [2, 4242]
+                .into_iter()
+                .map(|peer_id| TcpPunchCandidate {
+                    peer_id,
+                    tcp_nat_type: self.peer_nat_type,
+                    // A peer that answers with a FakeTCP version is a FakeTCP node
+                    // and advertises the bit; `supported_version: None` emulates a
+                    // node without FakeTCP (the 2.6.3 clients), which has neither.
+                    feature_flag: None,
+                    supports_faketcp_punch: self.supported_version.is_some(),
+                    has_direct_connection: false,
+                    has_recent_traffic: true,
+                })
+                .collect()
         }
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             true
@@ -2986,6 +3014,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn faketcp_is_offered_only_to_a_peer_with_the_bit() {
+        // FakeTCP on and a capable host here; only the peer's bit differs.
+        for (peer_version, offered) in [(None, 0), (Some(1), FAKETCP_HOLE_PUNCH_VERSION)] {
+            let events = Events::default();
+            let data = test_connector(
+                TestHost::new(true, events.clone()),
+                true,
+                peer_version,
+                false,
+            );
+            assert_eq!(
+                data.offered_round(2).await,
+                (
+                    if offered == 0 {
+                        PunchMode::Tcp
+                    } else {
+                        PunchMode::FakeTcp
+                    },
+                    false
+                )
+            );
+            data.do_punch_as_initiator(2).await.unwrap();
+            let events = events.lock().unwrap();
+            let offers: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Exchange(input) => Some(input.faketcp_version),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(offers, [Some(offered)], "{peer_version:?}");
+            let fake_connect = events.iter().any(|event| {
+                matches!(event, Event::Connect(options)
+                    if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
+            });
+            assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
+
+            // The by-id accessor reads the same bit; an unlisted peer has none.
+            assert_eq!(
+                data.peer_source.peer_supports_faketcp_punch(2).await,
+                offered != 0
+            );
+            assert!(!data.peer_source.peer_supports_faketcp_punch(3).await);
+        }
+    }
+
+    #[tokio::test]
     async fn faketcp_passive_path_uses_same_mode_and_allows_symmetric_source_port() {
         let events = Events::default();
         let mut host = TestHost::new(true, events.clone());
@@ -3403,6 +3478,7 @@ mod tests {
             peer_id,
             tcp_nat_type: NatType::PortRestricted,
             feature_flag: None,
+            supports_faketcp_punch: false,
             has_direct_connection: false,
             has_recent_traffic: true,
         };
@@ -3570,6 +3646,8 @@ mod tests {
                 peer_id: 8,
                 tcp_nat_type: NatType::Symmetric,
                 feature_flag: None,
+                // Capable, so only the missing entitlement stops FakeTCP.
+                supports_faketcp_punch: true,
                 has_direct_connection: false,
                 has_recent_traffic: true,
             }],

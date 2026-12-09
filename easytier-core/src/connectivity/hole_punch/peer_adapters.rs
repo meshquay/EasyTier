@@ -40,7 +40,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
-        self.list_route_snapshots()
+        let candidates: Vec<UdpPunchCandidate> = self
+            .list_route_snapshots()
             .await
             .into_iter()
             .filter_map(|route| {
@@ -63,15 +64,30 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                     udp_nat_type,
                     tcp_nat_type,
                     feature_flag: route.feature_flag,
+                    supports_faketcp_punch: route.supports_faketcp_punch,
                     has_direct_connection: peer_map.has_peer(route.peer_id),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
-            .collect()
+            .collect();
+        // Giga (S3): a peer's UDP punch RPCs refuse a caller without the
+        // hole-punch entitlement (`hole_punch_caller_entitled`), so this node
+        // does not start UDP punching toward such a peer either.
+        let mut entitled = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if PeerManagerCore::check_hole_punch_entitlement(self, candidate.peer_id).await {
+                entitled.push(candidate);
+            }
+        }
+        entitled
     }
 
+    /// The local half of the UDP fallback gate, the same test as the
+    /// `supports_faketcp_punch` bit this node advertises: FakeTCP rounds run
+    /// only while TCP hole punching runs.
     fn faketcp_hole_punching_enabled(&self) -> bool {
         PeerManagerCore::faketcp_hole_punching_enabled(self)
+            && !PeerManagerCore::tcp_hole_punching_disabled(self)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
@@ -170,7 +186,9 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
         // A UDP punch is FakeTCP's fallback, so a peer reached only through
-        // one is still FakeTCP's to punch.
+        // one is still FakeTCP's to punch. Only a peer that advertises FakeTCP
+        // gets this; for any other peer a UDP punch ends TCP punching, as
+        // before FakeTCP.
         let faketcp_first = PeerManagerCore::faketcp_hole_punching_enabled(self);
         let mut candidates = Vec::new();
         for route in self.list_route_snapshots().await {
@@ -188,7 +206,8 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
                 feature_flag: route.feature_flag,
-                has_direct_connection: if faketcp_first {
+                supports_faketcp_punch: route.supports_faketcp_punch,
+                has_direct_connection: if faketcp_first && route.supports_faketcp_punch {
                     peer_map.has_peer_beyond_udp_punch(route.peer_id)
                 } else {
                     peer_map.has_peer(route.peer_id)
@@ -203,6 +222,11 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
     /// own id are refused too, since an RPC caller id is sender-written.
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
         PeerManagerCore::check_hole_punch_entitlement(self, peer_id).await
+    }
+
+    /// Reads the route info directly, whatever the candidate filters.
+    async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::peer_supports_faketcp_punch(self, peer_id).await
     }
 
     fn rpc_stub(
@@ -251,12 +275,10 @@ mod tests {
     };
 
     /// Giga (S3): A and B are admins; credential peers C (unentitled) and D
-    /// (entitled) hang off B. A's TCP hole-punch candidates leave C out, so
-    /// neither a TCP nor a FakeTCP round is ever planned toward it.
-    #[tokio::test]
-    async fn tcp_punch_candidates_drop_unentitled_credential_peers() {
-        let a = start_admin(41).await;
-        let b = start_admin(42).await;
+    /// (entitled) hang off B, and A knows both. Returns A, B, C and D.
+    async fn admins_with_two_credential_peers(a_id: u8, b_id: u8) -> [Arc<PeerManagerCore>; 4] {
+        let a = start_admin(a_id).await;
+        let b = start_admin(b_id).await;
         let (unentitled, _) = start_credential_node(&b, &["ordinary"]).await;
         let (entitled, _) =
             start_credential_node(&b, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
@@ -295,8 +317,38 @@ mod tests {
         })
         .await;
         assert!(!a.check_hole_punch_entitlement(c_id).await);
+        [a, b, unentitled, entitled]
+    }
+
+    /// A's TCP hole-punch candidates leave C out, so neither a TCP nor a
+    /// FakeTCP round is ever planned toward it.
+    #[tokio::test]
+    async fn tcp_punch_candidates_drop_unentitled_credential_peers() {
+        let [a, b, unentitled, entitled] = admins_with_two_credential_peers(41, 42).await;
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
 
         let candidates: Vec<PeerId> = TcpHolePunchPeerSource::candidates(&*a)
+            .await
+            .into_iter()
+            .map(|candidate| candidate.peer_id)
+            .collect();
+        assert!(candidates.contains(&d_id), "{candidates:?}");
+        assert!(candidates.contains(&b.my_peer_id()), "{candidates:?}");
+        assert!(!candidates.contains(&c_id), "{candidates:?}");
+
+        for core in [a, b, unentitled, entitled] {
+            core.clear_resources().await;
+        }
+    }
+
+    /// A's UDP hole-punch candidates leave C out too: C's UDP punch RPCs
+    /// would refuse A's calls, and A never starts UDP punching toward it.
+    #[tokio::test]
+    async fn udp_punch_candidates_drop_unentitled_credential_peers() {
+        let [a, b, unentitled, entitled] = admins_with_two_credential_peers(43, 44).await;
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
+
+        let candidates: Vec<PeerId> = UdpHolePunchPeerSource::candidates(&*a)
             .await
             .into_iter()
             .map(|candidate| candidate.peer_id)

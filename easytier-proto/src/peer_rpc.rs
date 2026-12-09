@@ -173,6 +173,7 @@ impl From<RoutePeerInfo> for crate::core_peer::peer::Route {
             ipv6_addr: val.ipv6_addr,
             public_ipv6_addr: val.ipv6_public_addr_lease,
             ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+            supports_faketcp_punch: val.supports_faketcp_punch,
         }
     }
 }

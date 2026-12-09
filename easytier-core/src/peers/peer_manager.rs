@@ -306,7 +306,6 @@ impl PortablePeerManagerConfig {
         };
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
         runtime.feature_flags.avoid_relay_data |= flags.disable_relay_data;
-        runtime.feature_flags.drops_relay_data |= flags.disable_relay_data;
         let foreign_context_default_flags = flags.clone();
         Self {
             snapshot: PeerRuntimeSnapshot::new(runtime, flags),
@@ -987,7 +986,6 @@ impl PeerManagerCore {
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
         runtime.feature_flags.need_p2p = flags.need_p2p;
         runtime.feature_flags.avoid_relay_data |= flags.disable_relay_data;
-        runtime.feature_flags.drops_relay_data |= flags.disable_relay_data;
         runtime_config.update_peer(Arc::new(config.snapshot.clone()));
         let public_ipv6_state = public_ipv6_runtime.clone();
         let public_ipv6_runtime: Arc<dyn PublicIpv6Runtime> = public_ipv6_runtime;
@@ -1778,6 +1776,16 @@ impl PeerManagerCore {
             }
         }
         self.check_direct_tcp_entitlement(peer_id).await
+    }
+
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`). False for a peer
+    /// without route info.
+    pub async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        self.route
+            .get_peer_info(peer_id)
+            .await
+            .is_some_and(|info| info.supports_faketcp_punch)
     }
 
     /// Giga: whether the credential behind Noise static key `peer_pubkey` in

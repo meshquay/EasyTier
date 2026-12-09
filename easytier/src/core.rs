@@ -1730,8 +1730,18 @@ mod tests {
         assert!(!defaults.faketcp_spray);
         assert!(!defaults.faketcp_sweep);
         assert_eq!(defaults.faketcp_spray_ttl, 0);
-        assert_eq!(defaults.faketcp_tx_copies, 2);
+        // The gateway keeps the default single copy; the client asks for two.
+        assert_eq!(defaults.faketcp_tx_copies, 1);
         assert_eq!(defaults.faketcp_tx_spacing_ms, 2);
+        for argv in [
+            &["--faketcp-tx-copies", "2"][..],
+            &["--faketcp-tx-copies=2"],
+            &["--enable-faketcp-hole-punching", "--faketcp-tx-copies", "2"],
+        ] {
+            let uplink = flags(argv);
+            assert_eq!(uplink.faketcp_tx_copies, 2, "{argv:?}");
+            assert_eq!(uplink.faketcp_tx_spacing_ms, 2, "{argv:?}");
+        }
 
         let tuned = flags(&[
             "--faketcp-fec",
@@ -1742,7 +1752,7 @@ mod tests {
             "--faketcp-spray-ttl",
             "6",
             "--faketcp-tx-copies",
-            "1",
+            "4",
             "--faketcp-tx-spacing-ms",
             "5",
         ]);
@@ -1751,7 +1761,7 @@ mod tests {
         assert!(tuned.faketcp_spray);
         assert!(tuned.faketcp_sweep);
         assert_eq!(tuned.faketcp_spray_ttl, 6);
-        assert_eq!(tuned.faketcp_tx_copies, 1);
+        assert_eq!(tuned.faketcp_tx_copies, 4);
         assert_eq!(tuned.faketcp_tx_spacing_ms, 5);
     }
 

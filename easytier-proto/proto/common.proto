@@ -112,7 +112,9 @@ message Flags {
   // Hop limit of the sprayed SYNs; 0 keeps the OS default.
   uint32 faketcp_spray_ttl = 53 [(easytier.flag) = { default: "0" }];
   // Copies of every datagram sent over a punched FakeTCP connection (1-8).
-  uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "2" }];
+  // One by default: the gateway sends the video downstream and must not
+  // double it; the client sets 2 for its uplink.
+  uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "1" }];
   // Gap between those copies in milliseconds (at most 20).
   uint32 faketcp_tx_spacing_ms = 55 [(easytier.flag) = { default: "2" }];
 }
@@ -286,9 +288,14 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
-  // Set with disable_relay_data: the node drops data it would forward.
-  // avoid_relay_data alone only asks routes to prefer other paths.
-  bool drops_relay_data = 12;
+
+  // Giga: drops_relay_data (12) and supports_faketcp_punch (1001) were here.
+  // They moved to RoutePeerInfo (1102 and 1101), because a 2.6.3 node rebuilds
+  // this nested message from its own schema when it relays a credential
+  // peer's route info, and so drops fields it does not know. Never reuse
+  // these numbers; see docs/giga-proto-reservations.md.
+  reserved 12, 1001;
+  reserved "drops_relay_data", "supports_faketcp_punch";
 }
 
 enum SocketType {

@@ -505,6 +505,25 @@ impl PeerConn {
         )
     }
 
+    /// The transport the tunnel reports, such as `udp`, `tcp` or
+    /// `faketcp_<driver>`.
+    fn tunnel_type(&self) -> &str {
+        self.tunnel_info
+            .as_ref()
+            .map_or("", |info| info.tunnel_type.as_str())
+    }
+
+    /// A FakeTCP link that TCP hole punching opened.
+    pub(crate) fn is_faketcp_hole_punched(&self) -> bool {
+        self.origin == PeerConnectionOrigin::TcpHolePunch
+            && self.tunnel_type().starts_with("faketcp")
+    }
+
+    /// A link over UDP, punched or not.
+    pub(crate) fn is_udp(&self) -> bool {
+        self.tunnel_type() == "udp"
+    }
+
     /// A hole-punched link can finish the handshake and then pass nothing, so it
     /// carries data only after answering a ping. Other connections carry data
     /// from the start.

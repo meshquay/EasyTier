@@ -23,6 +23,9 @@ pub struct UdpPunchCandidate {
     pub udp_nat_type: NatType,
     pub tcp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
+    /// Giga: the peer advertises FakeTCP punching (the top-level
+    /// `RoutePeerInfo::supports_faketcp_punch`).
+    pub supports_faketcp_punch: bool,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
 }
@@ -30,17 +33,19 @@ pub struct UdpPunchCandidate {
 /// How long a peer goes without a direct connection before UDP punching joins
 /// FakeTCP punching: long enough for two FakeTCP rounds (15 s each) and the
 /// backoff between them. Giga's release value; StreamTier waits 120 s.
-// TODO(WP3b): UDP fallback after 40 s is WP3b's item; this sets only the
-// constant. WP3b owns when the gate opens (direct-entitlement gates S1-S4) and
-// what the fallback connection does once FakeTCP gets through.
 pub const UDP_FALLBACK_AFTER: Duration = Duration::from_secs(40);
 
-/// With FakeTCP punching on, UDP punching is the fallback. A peer gets it at
-/// once when both TCP NATs are symmetric, since no FakeTCP round can start
-/// between them, and otherwise after `UDP_FALLBACK_AFTER` without a direct
-/// connection. FakeTCP keeps punching meanwhile and replaces the UDP
-/// connection when it gets through. A peer `udp_only` names gets UDP punching
-/// at once, since FakeTCP never punches it.
+/// With FakeTCP punching on, UDP punching is the fallback, but only between
+/// two nodes that both punch FakeTCP. The caller consults the gate only when
+/// this node punches FakeTCP; the gate checks the peer's
+/// `supports_faketcp_punch` bit. A peer without the bit (every client on the
+/// 2.6.3 core) gets UDP punching at once, as before FakeTCP. A capable peer
+/// gets it at once when both TCP NATs are symmetric, since no FakeTCP round
+/// can start between them, and otherwise after `UDP_FALLBACK_AFTER` without a
+/// direct connection. FakeTCP keeps punching meanwhile, and once it gets
+/// through it carries the data while the UDP connection stays open as a
+/// standby (see `Peer::select_conn`). A peer `udp_only` names gets UDP
+/// punching at once, since FakeTCP never punches it.
 #[derive(Debug, Default)]
 pub struct UdpFallbackGate {
     relayed_since: Mutex<HashMap<PeerId, Instant>>,
@@ -67,8 +72,9 @@ impl UdpFallbackGate {
                     return false;
                 }
                 let since = *relayed_since.entry(candidate.peer_id).or_insert(now);
-                let faketcp_impossible = is_symmetric_tcp_nat(my_tcp_nat_type)
-                    && is_symmetric_tcp_nat(candidate.tcp_nat_type);
+                let faketcp_impossible = !candidate.supports_faketcp_punch
+                    || (is_symmetric_tcp_nat(my_tcp_nat_type)
+                        && is_symmetric_tcp_nat(candidate.tcp_nat_type));
                 faketcp_impossible
                     || udp_only(candidate.peer_id)
                     || now.duration_since(since) >= UDP_FALLBACK_AFTER
@@ -154,6 +160,7 @@ mod tests {
             udp_nat_type,
             tcp_nat_type: NatType::FullCone,
             feature_flag: Some(PeerFeatureFlag::default()),
+            supports_faketcp_punch: false,
             has_direct_connection: false,
             has_recent_traffic: false,
         }
@@ -260,6 +267,14 @@ mod tests {
         assert!(tasks.is_empty());
     }
 
+    /// A peer that advertises FakeTCP punching, as a node with FakeTCP on does.
+    fn capable(peer_id: PeerId, udp_nat_type: NatType) -> UdpPunchCandidate {
+        UdpPunchCandidate {
+            supports_faketcp_punch: true,
+            ..candidate(peer_id, udp_nat_type)
+        }
+    }
+
     fn admitted(
         gate: &UdpFallbackGate,
         now: Instant,
@@ -276,9 +291,9 @@ mod tests {
     fn udp_waits_for_faketcp_while_a_faketcp_round_can_start() {
         let gate = UdpFallbackGate::default();
         let start = Instant::now();
-        let mut symmetric_peer = candidate(2, NatType::PortRestricted);
+        let mut symmetric_peer = capable(2, NatType::PortRestricted);
         symmetric_peer.tcp_nat_type = NatType::Symmetric;
-        let cone_peer = candidate(3, NatType::PortRestricted);
+        let cone_peer = capable(3, NatType::PortRestricted);
         let peers = || vec![symmetric_peer.clone(), cone_peer.clone()];
 
         assert!(admitted(&gate, start, NatType::FullCone, peers()).is_empty());
@@ -298,12 +313,12 @@ mod tests {
     #[test]
     fn udp_starts_at_once_when_both_tcp_nats_are_symmetric() {
         let gate = UdpFallbackGate::default();
-        let mut symmetric_peer = candidate(2, NatType::PortRestricted);
+        let mut symmetric_peer = capable(2, NatType::PortRestricted);
         symmetric_peer.tcp_nat_type = NatType::Symmetric;
-        let cone_peer = candidate(3, NatType::PortRestricted);
+        let cone_peer = capable(3, NatType::PortRestricted);
         let unknown_peer = UdpPunchCandidate {
             tcp_nat_type: NatType::Unknown,
-            ..candidate(4, NatType::PortRestricted)
+            ..capable(4, NatType::PortRestricted)
         };
 
         let now = Instant::now();
@@ -322,7 +337,7 @@ mod tests {
     fn a_direct_connection_restarts_the_wait() {
         let gate = UdpFallbackGate::default();
         let start = Instant::now();
-        let relayed = candidate(2, NatType::PortRestricted);
+        let relayed = capable(2, NatType::PortRestricted);
         let direct = UdpPunchCandidate {
             has_direct_connection: true,
             ..relayed.clone()
@@ -347,8 +362,8 @@ mod tests {
     fn a_udp_only_peer_starts_at_once() {
         let gate = UdpFallbackGate::default();
         let peers = vec![
-            candidate(2, NatType::PortRestricted),
-            candidate(3, NatType::PortRestricted),
+            capable(2, NatType::PortRestricted),
+            capable(3, NatType::PortRestricted),
         ];
 
         let admitted: Vec<PeerId> = gate
@@ -359,6 +374,58 @@ mod tests {
             .map(|candidate| candidate.peer_id)
             .collect();
         assert_eq!(admitted, [3]);
+    }
+
+    #[test]
+    fn udp_starts_at_once_for_a_peer_without_the_faketcp_bit() {
+        // A FakeTCP node (the gateway) and a client on the 2.6.3 core, which
+        // never sets the bit: UDP punching starts at once, as before FakeTCP,
+        // while a capable peer in the same pass waits.
+        let gate = UdpFallbackGate::default();
+        let old_client = candidate(2, NatType::PortRestricted);
+        let no_flags = UdpPunchCandidate {
+            feature_flag: None,
+            ..candidate(3, NatType::PortRestricted)
+        };
+        let capable_peer = capable(4, NatType::PortRestricted);
+        let peers = || vec![old_client.clone(), no_flags.clone(), capable_peer.clone()];
+
+        let start = Instant::now();
+        assert_eq!(admitted(&gate, start, NatType::FullCone, peers()), [2, 3]);
+        let almost = start + UDP_FALLBACK_AFTER - Duration::from_secs(1);
+        assert_eq!(admitted(&gate, almost, NatType::FullCone, peers()), [2, 3]);
+        assert_eq!(
+            admitted(
+                &gate,
+                start + UDP_FALLBACK_AFTER,
+                NatType::FullCone,
+                peers()
+            ),
+            [2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn udp_waits_only_while_the_peer_advertises_faketcp() {
+        let gate = UdpFallbackGate::default();
+        let start = Instant::now();
+        let peer = capable(2, NatType::PortRestricted);
+        assert!(admitted(&gate, start, NatType::FullCone, vec![peer.clone()]).is_empty());
+
+        // The peer restarts without FakeTCP: its route now lacks the bit.
+        let restarted = UdpPunchCandidate {
+            supports_faketcp_punch: false,
+            ..peer
+        };
+        assert_eq!(
+            admitted(
+                &gate,
+                start + Duration::from_secs(1),
+                NatType::FullCone,
+                vec![restarted]
+            ),
+            [2]
+        );
     }
 
     #[test]
