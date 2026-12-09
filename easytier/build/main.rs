@@ -1,6 +1,8 @@
 use cfg_aliases::cfg_aliases;
 use std::env;
 
+mod version;
+
 #[cfg(target_os = "windows")]
 struct WindowsBuild {}
 
@@ -102,6 +104,21 @@ fn set_git_commit_date() {
     }
 }
 
+// The version when `git describe` fails: a source copy without .git gets its commit from
+// these variables and still prints the git build's format (see build/version.rs).
+fn set_version_fallback() {
+    println!("cargo:rerun-if-env-changed=GIGA_SOURCE_COMMIT");
+    println!("cargo:rerun-if-env-changed=GIGA_SOURCE_COMMIT_DATE");
+    let commit = env::var("GIGA_SOURCE_COMMIT").ok();
+    let date = env::var("GIGA_SOURCE_COMMIT_DATE").ok();
+    let fallback = version::fallback_version(
+        env!("CARGO_PKG_VERSION"),
+        commit.as_deref(),
+        date.as_deref(),
+    );
+    println!("cargo:rustc-env=GIGA_VERSION_FALLBACK={fallback}");
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg_aliases! {
         mobile: {
@@ -126,5 +143,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     check_locale();
     set_git_commit_date();
+    set_version_fallback();
     Ok(())
 }
