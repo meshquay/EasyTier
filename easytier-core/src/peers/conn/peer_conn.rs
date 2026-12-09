@@ -74,7 +74,6 @@ struct SecretProof {
 }
 
 /// The result of noise handshake.
-#[derive(Debug)]
 #[allow(dead_code)]
 struct NoiseHandshakeResult {
     peer_id: PeerId,
@@ -91,6 +90,33 @@ struct NoiseHandshakeResult {
     // the challenge will be sent to authorized peer and compare the proof against it.
     client_secret_proof: Option<SecretProof>,
     remote_features: Vec<String>,
+}
+
+// Logged during the handshake: no session keys, secret digest or proof.
+impl Debug for NoiseHandshakeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoiseHandshakeResult")
+            .field("peer_id", &self.peer_id)
+            .field("secure_auth_level", &self.secure_auth_level)
+            .field("peer_identity_type", &self.peer_identity_type)
+            .field("remote_network_name", &self.remote_network_name)
+            .field("remote_features", &self.remote_features)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Log view of a handshake request: the network secret digest is left out.
+struct HandshakeLog<'a>(&'a HandshakeRequest);
+
+impl Debug for HandshakeLog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeRequest")
+            .field("my_peer_id", &self.0.my_peer_id)
+            .field("version", &self.0.version)
+            .field("network_name", &self.0.network_name)
+            .field("features", &self.0.features)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -319,7 +345,7 @@ impl Debug for PeerConn {
         f.debug_struct("PeerConn")
             .field("conn_id", &self.conn_id)
             .field("my_peer_id", &self.my_peer_id)
-            .field("info", &self.info)
+            .field("info", &self.info.as_ref().map(HandshakeLog))
             .finish()
     }
 }
@@ -687,7 +713,7 @@ impl PeerConn {
             .pinned_remote_static_pubkey(self.tunnel_info.as_ref())
     }
 
-    async fn send_noise_msg<Msg: prost::Message + Debug>(
+    async fn send_noise_msg<Msg: prost::Message>(
         &self,
         pb: Msg,
         packet_type: PacketType,
@@ -695,14 +721,16 @@ impl PeerConn {
         metric_network_name: &str,
         hs: &mut snow::HandshakeState,
     ) -> Result<(), Error> {
+        let payload = pb.encode_to_vec();
+        // The message carries session root keys and secret proofs: log only
+        // its type, the peer ids and its size.
         tracing::info!(
-            "send noise msg: {:?}, packet_type: {:?}, from: {:?}, to: {:?}",
-            pb,
+            "send noise msg: packet_type: {:?}, from: {:?}, to: {:?}, payload_len: {}",
             packet_type,
             self.my_peer_id,
-            remote_peer_id
+            remote_peer_id,
+            payload.len()
         );
-        let payload = pb.encode_to_vec();
         let mut msg = vec![0u8; 4096];
         let msg_len = hs
             .write_message(&payload, &mut msg)
@@ -1265,7 +1293,7 @@ impl PeerConn {
         } else if hdr.packet_type == PacketType::HandShake as u8 {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             handshake_recved(self, &rsp.network_name)?;
-            tracing::info!("handshake request: {:?}", rsp);
+            tracing::info!("handshake request: {:?}", HandshakeLog(&rsp));
             self.record_control_rx(&rsp.network_name, first_pkt.buf_len() as u64);
             self.info = Some(rsp);
             self.is_client = Some(false);
@@ -1327,7 +1355,7 @@ impl PeerConn {
                 .await?;
             tracing::info!("waiting for handshake request from server");
             let rsp = self.wait_handshake_loop().await?;
-            tracing::info!("handshake response: {:?}", rsp);
+            tracing::info!("handshake response: {:?}", HandshakeLog(&rsp));
             self.info = Some(rsp);
             self.is_client = Some(true);
         }
@@ -1888,6 +1916,119 @@ mod tests {
                 "{origin:?}",
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
+        }
+    }
+
+    /// Records every span and event field emitted on this thread, at every
+    /// level, as text.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<String>>);
+
+    struct CaptureFields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for CaptureFields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, " {}={:?}", field.name(), value);
+        }
+    }
+
+    impl tracing::Subscriber for CapturedLogs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            span.record(&mut CaptureFields(&mut self.0.lock().unwrap()));
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values.record(&mut CaptureFields(&mut self.0.lock().unwrap()));
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut CaptureFields(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn assert_not_logged(logs: &str, what: &str, secret: &[u8]) {
+        assert!(!secret.is_empty(), "{what} is empty");
+        let list = format!("{secret:?}");
+        let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        for form in [
+            &list[1..list.len() - 1],
+            &hex,
+            &BASE64_STANDARD.encode(secret),
+        ] {
+            // Never print the secret itself.
+            assert!(!logs.contains(form), "{what} appears in the logs");
+        }
+    }
+
+    fn secure_context(peer_key: u8) -> Arc<NoopPeerContext> {
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let private = StaticSecret::from([peer_key; 32]);
+        Arc::new(
+            NoopPeerContext::new(crate::peers::context::NetworkIdentity::new(
+                "log-redaction".to_owned(),
+                "log-redaction-secret".to_owned(),
+            ))
+            .with_secure_mode(SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+                local_public_key: Some(
+                    BASE64_STANDARD.encode(PublicKey::from(&private).as_bytes()),
+                ),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn secure_handshake_never_logs_key_material() {
+        let logs = CapturedLogs::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(
+            1,
+            secure_context(1),
+            client_tunnel,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut server = PeerConn::new(
+            2,
+            secure_context(2),
+            server_tunnel,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (client_result, server_result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(())),
+            )
+        })
+        .await
+        .expect("peer handshake timed out");
+        client_result.unwrap();
+        server_result.unwrap();
+        tracing::info!("after handshake: {:?} {:?}", client, server);
+
+        let logs = logs.0.lock().unwrap().clone();
+        assert!(
+            logs.contains("send noise msg"),
+            "the handshake was not logged"
+        );
+        let client_noise = client.noise_handshake_result.as_ref().unwrap();
+        let server_noise = server.noise_handshake_result.as_ref().unwrap();
+        let root_key = client_noise.session.root_key();
+        assert_eq!(root_key, server_noise.session.root_key());
+        assert_not_logged(&logs, "session root key", &root_key);
+        assert!(!logs.contains("log-redaction-secret"));
+        assert_not_logged(&logs, "network secret digest", &server_noise.secret_digest);
+        if let Some(proof) = &server_noise.client_secret_proof {
+            assert_not_logged(&logs, "secret proof", &proof.proof);
         }
     }
 }
