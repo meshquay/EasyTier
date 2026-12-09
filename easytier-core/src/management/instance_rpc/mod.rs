@@ -236,8 +236,15 @@ async fn persist_config_patch(
     storage: &dyn ConfigFileStorage,
     control: &crate::instance::manager::ConfigFileControl,
     config: &TomlConfig,
+    acl_only: bool,
 ) -> anyhow::Result<()> {
-    if control.is_read_only() {
+    // Giga R2: a config with no file (`--config-file -` or command-line options
+    // only: `ConfigFileControl::STATIC_CONFIG`) has nothing to persist. An
+    // ACL-only patch then applies in memory only, as in Giga 2.6.3: a restart
+    // begins from the config's own ACL again, and the runner re-applies its ACL
+    // after every start. Every other patch on such a config, and every patch on
+    // a read-only file, is still refused.
+    if control.is_read_only() && !(acl_only && control.path.is_none()) {
         anyhow::bail!("configuration file is read-only");
     }
     let Some(path) = control.path.as_deref() else {
@@ -260,11 +267,35 @@ where
     H: CoreInstanceHost,
 {
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()> {
+        self.persist_patch(instance_id, config, false).await
+    }
+
+    async fn persist_acl_only(
+        &self,
+        instance_id: uuid::Uuid,
+        config: &TomlConfig,
+    ) -> anyhow::Result<()> {
+        self.persist_patch(instance_id, config, true).await
+    }
+}
+
+#[cfg(feature = "web-client")]
+impl<F, H> ManagerConfigPatchPersistence<F, H>
+where
+    F: InstanceFactory<Instance = CoreInstance<H>>,
+    H: CoreInstanceHost,
+{
+    async fn persist_patch(
+        &self,
+        instance_id: uuid::Uuid,
+        config: &TomlConfig,
+        acl_only: bool,
+    ) -> anyhow::Result<()> {
         let control = self
             .manager
             .config_control(instance_id)
             .ok_or_else(|| anyhow::anyhow!("configuration file control is unavailable"))?;
-        persist_config_patch(self.storage.as_ref(), &control, config).await
+        persist_config_patch(self.storage.as_ref(), &control, config, acl_only).await
     }
 }
 
@@ -319,12 +350,63 @@ mod config_patch_persistence_tests {
         let storage = RecordingStorage::default();
         let control = ConfigFileControl::new(None, ConfigFilePermission::default());
 
-        persist_config_patch(&storage, &control, &TomlConfig::default())
+        persist_config_patch(&storage, &control, &TomlConfig::default(), false)
             .await
             .unwrap();
 
         assert_eq!(storage.inspections.load(Ordering::Relaxed), 0);
         assert_eq!(storage.writes.load(Ordering::Relaxed), 0);
+    }
+
+    /// The control `run_main` gives the R2 runner's core: `--config-file -`
+    /// (`load_config_from_file` returns `STATIC_CONFIG`), then the runner's
+    /// command-line network options merged in, which sets read-only and
+    /// no-delete again (`easytier::core::run_main`).
+    fn runner_stdin_control() -> ConfigFileControl {
+        let mut control = ConfigFileControl::STATIC_CONFIG;
+        control.set_read_only(true);
+        control.set_no_delete(true);
+        control
+    }
+
+    #[tokio::test]
+    async fn a_config_without_a_file_keeps_only_an_acl_only_patch_in_memory() {
+        for control in [ConfigFileControl::STATIC_CONFIG, runner_stdin_control()] {
+            let storage = RecordingStorage::default();
+
+            persist_config_patch(&storage, &control, &TomlConfig::default(), true)
+                .await
+                .unwrap();
+            let error = persist_config_patch(&storage, &control, &TomlConfig::default(), false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.to_string(), "configuration file is read-only");
+            assert_eq!(storage.inspections.load(Ordering::Relaxed), 0);
+            assert_eq!(storage.writes.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_config_file_still_refuses_an_acl_only_patch() {
+        // A read-only file, and a file whose control is read-only because it
+        // uses environment variables or took command-line options.
+        let control = ConfigFileControl::new(
+            Some(PathBuf::from("bootstrap.toml")),
+            ConfigFilePermission::from(ConfigFilePermission::READ_ONLY)
+                .with_flag(ConfigFilePermission::NO_DELETE),
+        );
+        for acl_only in [true, false] {
+            let storage = RecordingStorage::default();
+
+            let error = persist_config_patch(&storage, &control, &TomlConfig::default(), acl_only)
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.to_string(), "configuration file is read-only");
+            assert_eq!(storage.inspections.load(Ordering::Relaxed), 0);
+            assert_eq!(storage.writes.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]
@@ -336,7 +418,7 @@ mod config_patch_persistence_tests {
             ConfigFilePermission::default(),
         );
 
-        let error = persist_config_patch(&storage, &control, &TomlConfig::default())
+        let error = persist_config_patch(&storage, &control, &TomlConfig::default(), false)
             .await
             .unwrap_err();
 

@@ -22,6 +22,19 @@ use crate::{
 #[async_trait::async_trait]
 pub trait ConfigPatchPersistence: Send + Sync {
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()>;
+
+    /// Giga R2: persists the configuration after an ACL-only patch. Its only
+    /// caller is `apply_acl_patch`, which `apply_config_patch` reaches only for
+    /// a patch that passes `is_acl_only_patch`. The default is [`Self::persist`];
+    /// the process-level persistence lets a config with no file (stdin, as the
+    /// R2 runner launches the core) keep such a patch in memory only.
+    async fn persist_acl_only(
+        &self,
+        instance_id: uuid::Uuid,
+        config: &TomlConfig,
+    ) -> anyhow::Result<()> {
+        self.persist(instance_id, config).await
+    }
 }
 
 /// Receipt of one config patch (Giga). The ACL fields always describe the ACL
@@ -390,7 +403,14 @@ where
     let runtime = runtime_config_from_normalized(&normalized);
     #[cfg(feature = "proxy-smoltcp-stack")]
     let prepared = instance.prepare_port_forwards(&runtime).await?;
-    persist_candidate_if_changed(instance, config, &candidate, persistence).await?;
+    // `persist_candidate_if_changed`, through `persist_acl_only`.
+    if config.dump() != candidate.dump()
+        && let Some(persistence) = persistence
+    {
+        persistence
+            .persist_acl_only(instance.instance_id(), &candidate)
+            .await?;
+    }
     let published = std::sync::atomic::AtomicBool::new(false);
     let committed = instance
         .commit_runtime_config_under_operation(
@@ -408,7 +428,9 @@ where
         // the file already matches the running ACL.
         if !published.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(persistence) = persistence
-            && let Err(restore_error) = persistence.persist(instance.instance_id(), config).await
+            && let Err(restore_error) = persistence
+                .persist_acl_only(instance.instance_id(), config)
+                .await
         {
             return Err(error.context(format!(
                 "failed to restore durable configuration after ACL update: {restore_error:#}"
