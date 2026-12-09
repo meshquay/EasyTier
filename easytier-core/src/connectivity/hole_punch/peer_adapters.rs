@@ -163,10 +163,14 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         // A UDP punch is FakeTCP's fallback, so a peer reached only through
         // one is still FakeTCP's to punch.
         let faketcp_first = PeerManagerCore::faketcp_hole_punching_enabled(self);
-        self.list_route_snapshots()
-            .await
-            .into_iter()
-            .map(|route| TcpPunchCandidate {
+        let mut candidates = Vec::new();
+        for route in self.list_route_snapshots().await {
+            // Giga (S3): a peer without the direct-TCP entitlement is no
+            // candidate for TCP or FakeTCP punching at all.
+            if !PeerManagerCore::check_direct_tcp_entitlement(self, route.peer_id).await {
+                continue;
+            }
+            candidates.push(TcpPunchCandidate {
                 peer_id: route.peer_id,
                 tcp_nat_type: route
                     .stun_info
@@ -181,8 +185,9 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     peer_map.has_peer(route.peer_id)
                 },
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
-            })
-            .collect()
+            });
+        }
+        candidates
     }
 
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
@@ -223,5 +228,74 @@ impl HolePunchRpcRegistry for PeerManagerCore {
             .rpc_server()
             .registry()
             .unregister(service, PeerManagerCore::network_name(self));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peers::peer_manager::{
+        DIRECT_TCP_ENTITLEMENT_GROUP,
+        direct_tcp_entitlement_tests::{connect, start_admin, start_credential_node, wait_until},
+    };
+
+    /// Giga (S3): A and B are admins; credential peers C (unentitled) and D
+    /// (entitled) hang off B. A's TCP hole-punch candidates leave C out, so
+    /// neither a TCP nor a FakeTCP round is ever planned toward it.
+    #[tokio::test]
+    async fn tcp_punch_candidates_drop_unentitled_credential_peers() {
+        let a = start_admin(41).await;
+        let b = start_admin(42).await;
+        let (unentitled, _) = start_credential_node(&b, &["ordinary"]).await;
+        let (entitled, _) =
+            start_credential_node(&b, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        let (server, _) = connect(
+            &a,
+            PeerConnectionOrigin::Manual,
+            &b,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        server.unwrap();
+        // An unentitled credential cannot hold any gated link, so both
+        // credential peers use ungated in-process attached links.
+        for client in [&unentitled, &entitled] {
+            let (server, _) = connect(
+                client,
+                PeerConnectionOrigin::Attached,
+                &b,
+                PeerConnectionOrigin::Attached,
+                "ring",
+            )
+            .await;
+            server.unwrap();
+        }
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
+        wait_until("A to learn both credential peers' groups", || {
+            let a = a.clone();
+            async move {
+                a.check_direct_tcp_entitlement(d_id).await
+                    && a.get_route()
+                        .get_peer_groups(c_id)
+                        .iter()
+                        .any(|group| group == "ordinary")
+            }
+        })
+        .await;
+        assert!(!a.check_direct_tcp_entitlement(c_id).await);
+
+        let candidates: Vec<PeerId> = TcpHolePunchPeerSource::candidates(&*a)
+            .await
+            .into_iter()
+            .map(|candidate| candidate.peer_id)
+            .collect();
+        assert!(candidates.contains(&d_id), "{candidates:?}");
+        assert!(candidates.contains(&b.my_peer_id()), "{candidates:?}");
+        assert!(!candidates.contains(&c_id), "{candidates:?}");
+
+        for core in [a, b, unentitled, entitled] {
+            core.clear_resources().await;
+        }
     }
 }
