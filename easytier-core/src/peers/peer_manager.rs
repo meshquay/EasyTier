@@ -2550,13 +2550,11 @@ impl PeerOutboundPacketRouter {
 
     async fn run_nic_packet_process_pipeline(&self, data: &mut ZCPacket) -> bool {
         // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
-        if !self.acl_filter.process_packet_with_acl(
-            data,
-            false,
-            None,
-            |_| false,
-            self.route.as_ref(),
-        ) {
+        if !self
+            .acl_filter
+            .process_packet_with_acl(data, false, None, None, |_| false, self.route.as_ref())
+            .await
+        {
             return false;
         }
 
@@ -3266,13 +3264,25 @@ impl PeerPacketRouter {
             .compress_rx_bytes_after
             .add(ret.buf_len() as u64);
 
-        if !self.acl_filter.process_packet_with_acl(
-            &ret,
-            true,
-            self.context.ipv4().map(|x| x.address()),
-            |dst| self.context.is_ip_local_ipv6(&dst),
+        // Credential peers may only send from IPs they own (A09-BLOCK-001).
+        let source_peer_id = crate::peers::acl::filter::credential_source_peer_id(
+            self.peers.get_peer_identity_type(from_peer_id),
             self.route.as_ref(),
-        ) {
+            from_peer_id,
+        )
+        .await;
+        if !self
+            .acl_filter
+            .process_packet_with_acl(
+                &ret,
+                true,
+                source_peer_id,
+                self.context.ipv4().map(|x| x.address()),
+                |dst| self.context.is_ip_local_ipv6(&dst),
+                self.route.as_ref(),
+            )
+            .await
+        {
             return;
         }
 
