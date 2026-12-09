@@ -353,6 +353,23 @@ impl Peer {
         ret
     }
 
+    /// Whether data sent to this peer directly would arrive: some open connection
+    /// carries data. Otherwise data follows the route through other nodes.
+    pub fn carries_data(&self) -> bool {
+        if self
+            .default_conn
+            .load()
+            .as_ref()
+            .is_some_and(|conn| !conn.is_closed() && conn.carries_data())
+        {
+            return true;
+        }
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && conn.carries_data()
+        })
+    }
+
     pub fn has_live_conns(&self) -> bool {
         if self
             .default_conn
@@ -369,6 +386,13 @@ impl Peer {
         self.conns
             .iter()
             .any(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
+    }
+
+    pub(crate) fn has_conn_beyond_udp_punch(&self) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && !conn.is_udp_hole_punched()
+        })
     }
 
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
