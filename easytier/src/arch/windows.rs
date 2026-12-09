@@ -176,6 +176,9 @@ impl Drop for ComInitializer {
     }
 }
 
+// Kept for the firewall tests below: the core no longer adds firewall rules
+// for itself or its interfaces (the supervisor controls Windows Firewall).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
     let _com = ComInitializer::new()?;
     // Create firewall policy instance
@@ -235,6 +238,7 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn add_self_to_firewall_allowlist() -> anyhow::Result<()> {
     do_add_self_to_firewall_allowlist(true)?;
     do_add_self_to_firewall_allowlist(false)?;
@@ -242,6 +246,7 @@ pub fn add_self_to_firewall_allowlist() -> anyhow::Result<()> {
 }
 
 /// Add firewall rules for specified network interface to allow all traffic
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Result<()> {
     let _com = ComInitializer::new()?;
 
@@ -288,6 +293,7 @@ pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Resu
 }
 
 /// Add firewall rules for a specific protocol
+#[cfg_attr(not(test), allow(dead_code))]
 fn add_protocol_firewall_rules(
     policy: &INetFwPolicy2,
     interface_name: &str,
