@@ -49,6 +49,8 @@ pub(crate) enum PeerEvent {
     PeerRemoved(PeerId),
     PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
     PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
+    /// A connection to this peer answered its first ping.
+    PeerConnConfirmed(PeerId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,7 @@ pub(crate) enum PeerContextEvent {
     PeerRemoved(PeerId),
     PeerConnAdded,
     PeerConnRemoved,
+    PeerConnConfirmed,
 }
 
 pub(crate) type PeerContextEventSubscriber = tokio::sync::broadcast::Receiver<PeerContextEvent>;
@@ -141,6 +144,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
+            drops_relay_data: flags.disable_relay_data,
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -841,6 +845,7 @@ impl PeerContext for CorePeerContext {
         let mut flags = snapshot.runtime.feature_flags;
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
+        flags.drops_relay_data = snapshot.flags.disable_relay_data;
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags
     }
@@ -1026,6 +1031,7 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerRemoved(peer_id) => PeerContextEvent::PeerRemoved(*peer_id),
             PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
             PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
+            PeerEvent::PeerConnConfirmed(_) => PeerContextEvent::PeerConnConfirmed,
         };
         let _ = self.peer_events.send(context_event);
         let event = match event {
@@ -1033,6 +1039,7 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
             PeerEvent::PeerConnAdded(info) => CoreEvent::PeerConnAdded(info),
             PeerEvent::PeerConnRemoved(info) => CoreEvent::PeerConnRemoved(info),
+            PeerEvent::PeerConnConfirmed(_) => return,
         };
         self.events.emit(event);
     }
@@ -1713,6 +1720,11 @@ pub(crate) mod tests {
         assert_eq!(
             events.recv().await.unwrap(),
             PeerContextEvent::PeerConnRemoved
+        );
+        context.issue_event(PeerEvent::PeerConnConfirmed(7));
+        assert_eq!(
+            events.recv().await.unwrap(),
+            PeerContextEvent::PeerConnConfirmed
         );
         context.issue_event(PeerEvent::PeerRemoved(7));
         assert_eq!(
