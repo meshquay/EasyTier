@@ -3095,21 +3095,22 @@ mod tests {
                 )
             );
             data.do_punch_as_initiator(2).await.unwrap();
-            let events = events.lock().unwrap();
-            let offers: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Exchange(input) => Some(input.faketcp_version),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(offers, [Some(offered)], "{peer_version:?}");
-            let fake_connect = events.iter().any(|event| {
-                matches!(event, Event::Connect(options)
+            {
+                let events = events.lock().unwrap();
+                let offers: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Exchange(input) => Some(input.faketcp_version),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(offers, [Some(offered)], "{peer_version:?}");
+                let fake_connect = events.iter().any(|event| {
+                    matches!(event, Event::Connect(options)
                     if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
-            });
-            assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
-            drop(events);
+                });
+                assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
+            }
 
             // The by-id accessor reads the same bit; an unlisted peer has none.
             assert_eq!(
