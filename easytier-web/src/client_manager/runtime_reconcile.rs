@@ -25,6 +25,7 @@ use easytier::{
         web::HeartbeatRequest,
     },
 };
+use easytier_core::config::api::restore_redacted_network_config_secrets;
 use optionize::Retain;
 
 use super::session::{SessionConfigClient, SessionPeerClient, SessionRpcClient};
@@ -576,13 +577,15 @@ pub(super) async fn prepare_web_source_runtime_reconcile(
         });
     }
 
-    let current_config = get_runtime_config(
+    let mut current_config = get_runtime_config(
         config_client,
         peer_client,
         inst_id,
         support_manual_routes_patch,
     )
     .await?;
+    // Cores redact their secrets in GetConfig; compare against the desired ones.
+    restore_redacted_network_config_secrets(&mut current_config, &desired_config);
 
     prepare_web_source_runtime_reconcile_from_current(
         &current_config,
@@ -644,6 +647,7 @@ pub(super) async fn apply_web_source_runtime_reconcile(
                 heartbeat.support_manual_routes_patch,
             )
             .await?;
+            restore_redacted_network_config_secrets(&mut current_config, &desired_config);
             ensure_runtime_config_converged(
                 &current_config,
                 &desired_config,
@@ -671,6 +675,7 @@ pub(super) async fn apply_web_source_runtime_reconcile(
                 heartbeat.support_manual_routes_patch,
             )
             .await?;
+            restore_redacted_network_config_secrets(&mut current_config, &desired_config);
             ensure_runtime_config_converged(
                 &current_config,
                 &desired_config,
@@ -1169,6 +1174,28 @@ mod tests {
         assert_eq!(patch, InstanceConfigPatch::default());
         ensure_runtime_config_converged(&current, &desired, false, true)
             .expect("runtime converged");
+    }
+
+    #[test]
+    fn redacted_runtime_readback_converges_after_restoring_desired_secrets() {
+        let desired = config_with_port_forwards(Vec::new());
+        let mut current = desired.clone();
+        easytier_core::config::api::redact_network_config_secrets(&mut current);
+        assert_eq!(current.network_secret.as_deref(), Some("<redacted>"));
+        // Unrestored, the redacted secret looks like a secret change.
+        assert!(
+            web_source_runtime_patch(&current, &desired, false, true)
+                .unwrap()
+                .is_none()
+        );
+
+        restore_redacted_network_config_secrets(&mut current, &desired);
+
+        assert_eq!(
+            web_source_runtime_patch(&current, &desired, false, true).unwrap(),
+            Some(InstanceConfigPatch::default())
+        );
+        ensure_runtime_config_converged(&current, &desired, false, true).unwrap();
     }
 
     #[test]
