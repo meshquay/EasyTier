@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::io;
 use std::net::SocketAddr;
@@ -70,6 +71,36 @@ impl Drop for WinDivertReader {
     }
 }
 
+/// What the capture thread needs from its sniffing handle. A trait so the
+/// error paths of [`WinDivertTun::start`] run in tests without the driver.
+trait CaptureReader: Send + Sync + 'static {
+    /// Blocks for the next captured IP packet.
+    fn recv_packet<'a>(&self, buffer: &'a mut [u8]) -> Result<Cow<'a, [u8]>, WinDivertError>;
+    /// Makes a blocked and every later `recv_packet` fail.
+    fn shutdown_recv(&self) -> anyhow::Result<()>;
+}
+
+impl CaptureReader for WinDivertReader {
+    fn recv_packet<'a>(&self, buffer: &'a mut [u8]) -> Result<Cow<'a, [u8]>, WinDivertError> {
+        self.recv(Some(buffer)).map(|packet| packet.data)
+    }
+
+    fn shutdown_recv(&self) -> anyhow::Result<()> {
+        self.shutdown()
+    }
+}
+
+/// The injection handle. Dropping it closes it, on every path.
+struct WinDivertInjector(WinDivert<layer::NetworkLayer>);
+
+impl Drop for WinDivertInjector {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.close(windivert::CloseAction::Nothing) {
+            tracing::error!("WinDivertSender close failed: {:?}", e);
+        }
+    }
+}
+
 /// Packets waiting for the send thread; about 0.4 s of 100 Mbps video.
 const SEND_QUEUE_LEN: usize = 4096;
 const SLOW_SEND: Duration = Duration::from_millis(200);
@@ -77,13 +108,13 @@ const SLOW_SEND: Duration = Duration::from_millis(200);
 pub struct WinDivertTun {
     recv_queue: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     send_queue: SyncSender<Vec<u8>>,
-    reader: Arc<WinDivertReader>,
+    reader: Arc<dyn CaptureReader>,
 }
 
 impl Drop for WinDivertTun {
     fn drop(&mut self) {
         // Dropping send_queue ends the send thread, which closes its handle.
-        if let Err(e) = self.reader.shutdown() {
+        if let Err(e) = self.reader.shutdown_recv() {
             tracing::error!("WinDivertReader shutdown failed: {:?}", e);
         }
     }
@@ -101,25 +132,63 @@ impl WinDivertTun {
     }
 
     fn with_filter(filter: String) -> io::Result<Self> {
-        let (tx, rx) = tokio::sync::mpsc::channel(super::DRIVER_QUEUE_LEN);
         tracing::debug!(%filter, "WinDivertTun created with filter");
+        Self::start(
+            // Sniff mode: 1 (WINDIVERT_FLAG_SNIFF)
+            // Layer: Network (0)
+            // Priority: 0
+            || {
+                WinDivert::network(&filter, 0, open_flags().set_sniff())
+                    .map(WinDivertReader::new)
+                    .map_err(io::Error::other)
+            },
+            // Injection handle: filter "false" captures nothing.
+            || {
+                WinDivert::network("false", 0, open_flags())
+                    .map(WinDivertInjector)
+                    .map_err(io::Error::other)
+            },
+        )
+    }
 
-        // Sniff mode: 1 (WINDIVERT_FLAG_SNIFF)
-        // Layer: Network (0)
-        // Priority: 0
-        let flags = open_flags().set_sniff();
-        let reader = WinDivert::network(&filter, 0, flags).map_err(io::Error::other)?;
-        let reader = Arc::new(WinDivertReader::new(reader));
-        let reader_clone = reader.clone();
+    /// Opens the capture handle and starts its thread, then the injection
+    /// handle and its thread. When a later step fails, the capture is shut
+    /// down, its thread joined and its handle closed before the error returns.
+    fn start<R: CaptureReader>(
+        open_reader: impl FnOnce() -> io::Result<R>,
+        open_injector: impl FnOnce() -> io::Result<WinDivertInjector>,
+    ) -> io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::channel(super::DRIVER_QUEUE_LEN);
+        let reader: Arc<dyn CaptureReader> = Arc::new(open_reader()?);
+        // A failed spawn drops the closure and with it the thread's reference.
+        let capture = spawn_capture_thread(reader.clone(), tx)?;
+        match open_injector().and_then(spawn_send_thread) {
+            Ok(send_queue) => Ok(Self {
+                recv_queue: Mutex::new(rx),
+                send_queue,
+                reader,
+            }),
+            Err(error) => {
+                stop_capture(&*reader, rx, capture);
+                // The last reference: dropping it closes the capture handle.
+                drop(reader);
+                Err(error)
+            }
+        }
+    }
+}
 
-        std::thread::spawn(move || {
-            let reader = reader_clone;
+fn spawn_capture_thread(
+    reader: Arc<dyn CaptureReader>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("windivert-recv".into())
+        .spawn(move || {
             let mut buffer = vec![0u8; 65536];
             loop {
-                match reader.recv(Some(&mut buffer)) {
-                    Ok(packet) => {
-                        let data = &packet.data;
-
+                match reader.recv_packet(&mut buffer) {
+                    Ok(data) => {
                         let mut eth_data = vec![0u8; 14 + data.len()];
                         // Set EtherType
                         if !data.is_empty() && data[0] >> 4 == 4 {
@@ -129,7 +198,7 @@ impl WinDivertTun {
                             eth_data[12] = 0x86;
                             eth_data[13] = 0xDD;
                         }
-                        eth_data[14..].copy_from_slice(data);
+                        eth_data[14..].copy_from_slice(&data);
 
                         let started = Instant::now();
                         if tx.blocking_send(eth_data).is_err() {
@@ -149,38 +218,49 @@ impl WinDivertTun {
                     }
                 }
             }
-        });
-
-        // Injection handle: filter "false" captures nothing. WinDivertSend blocks
-        // until the stack accepts the packet, so it runs on its own thread and
-        // never on the node's single runtime thread.
-        let mut sender = WinDivert::network("false", 0, open_flags()).map_err(io::Error::other)?;
-        let (send_queue, send_rx) = sync_channel::<Vec<u8>>(SEND_QUEUE_LEN);
-        std::thread::Builder::new()
-            .name("windivert-send".into())
-            .spawn(move || {
-                for ip_data in send_rx {
-                    let mut pkt = unsafe { WinDivertPacket::<layer::NetworkLayer>::new(ip_data) };
-                    pkt.address.set_outbound(true);
-                    let started = Instant::now();
-                    if let Err(e) = sender.send(&pkt) {
-                        tracing::warn!("WinDivert send failed: {}", e);
-                    }
-                    let took = started.elapsed();
-                    if took >= SLOW_SEND {
-                        tracing::warn!(?took, "WinDivert send was slow");
-                    }
-                }
-                if let Err(e) = sender.close(windivert::CloseAction::Nothing) {
-                    tracing::error!("WinDivertSender close failed: {:?}", e);
-                }
-            })?;
-
-        Ok(Self {
-            recv_queue: Mutex::new(rx),
-            send_queue,
-            reader,
         })
+}
+
+/// WinDivertSend blocks until the stack accepts the packet, so it runs on its
+/// own thread and never on the node's single runtime thread.
+fn spawn_send_thread(sender: WinDivertInjector) -> io::Result<SyncSender<Vec<u8>>> {
+    let (send_queue, send_rx) = sync_channel::<Vec<u8>>(SEND_QUEUE_LEN);
+    std::thread::Builder::new()
+        .name("windivert-send".into())
+        .spawn(move || {
+            for ip_data in send_rx {
+                let mut pkt = unsafe { WinDivertPacket::<layer::NetworkLayer>::new(ip_data) };
+                pkt.address.set_outbound(true);
+                let started = Instant::now();
+                if let Err(e) = sender.0.send(&pkt) {
+                    tracing::warn!("WinDivert send failed: {}", e);
+                }
+                let took = started.elapsed();
+                if took >= SLOW_SEND {
+                    tracing::warn!(?took, "WinDivert send was slow");
+                }
+            }
+            // Dropping the injector closes its handle.
+        })?;
+    Ok(send_queue)
+}
+
+/// Ends a capture thread that has no tun to feed: shutdown wakes a blocked
+/// recv, and closing the queue fails a send blocked on a full queue.
+fn stop_capture(
+    reader: &dyn CaptureReader,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    thread: std::thread::JoinHandle<()>,
+) {
+    drop(rx);
+    if let Err(e) = reader.shutdown_recv() {
+        // Without the shutdown recv may block until the next packet, which
+        // then finds the queue closed. Do not wait for that.
+        tracing::error!("WinDivertReader shutdown failed: {:?}", e);
+        return;
+    }
+    if thread.join().is_err() {
+        tracing::error!("WinDivert capture thread panicked");
     }
 }
 
@@ -332,6 +412,7 @@ impl stack::Tun for WinDivertTun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const NO_INSTALLS: u64 = 0x0010;
 
@@ -348,5 +429,122 @@ mod tests {
         // place that names a WinDivertFlags constructor.
         let source = include_str!("windivert.rs");
         assert_eq!(source.matches(concat!("WinDivertFlags", "::")).count(), 1);
+    }
+
+    /// A capture handle without the driver. Its recv blocks until shutdown
+    /// or, when `flood` is set, returns a packet on every call until then.
+    struct FakeReader {
+        flood: bool,
+        shut: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+        recvs: Arc<AtomicUsize>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl FakeReader {
+        fn new(flood: bool) -> (Self, Arc<AtomicUsize>, Arc<AtomicBool>) {
+            let recvs = Arc::new(AtomicUsize::new(0));
+            let closed = Arc::new(AtomicBool::new(false));
+            let reader = Self {
+                flood,
+                shut: std::sync::Mutex::new(false),
+                wake: std::sync::Condvar::new(),
+                recvs: recvs.clone(),
+                closed: closed.clone(),
+            };
+            (reader, recvs, closed)
+        }
+    }
+
+    impl CaptureReader for FakeReader {
+        fn recv_packet<'a>(&self, buffer: &'a mut [u8]) -> Result<Cow<'a, [u8]>, WinDivertError> {
+            self.recvs.fetch_add(1, Ordering::SeqCst);
+            let mut shut = self.shut.lock().unwrap();
+            if self.flood && !*shut {
+                buffer[0] = 0x45;
+                return Ok(Cow::Borrowed(&buffer[..20]));
+            }
+            while !*shut {
+                shut = self.wake.wait(shut).unwrap();
+            }
+            Err(io::Error::from(io::ErrorKind::BrokenPipe).into())
+        }
+
+        fn shutdown_recv(&self) -> anyhow::Result<()> {
+            *self.shut.lock().unwrap() = true;
+            self.wake.notify_all();
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeReader {
+        /// Stands for WinDivertReader's close of its handle.
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn failed_injector_open() -> io::Result<WinDivertInjector> {
+        Err(io::Error::other("injected injector open failure"))
+    }
+
+    /// The capture thread holds its own reference to the reader, so the fake
+    /// handle can only be closed once that thread has ended.
+    #[test]
+    fn a_failed_injector_open_closes_a_blocked_capture_and_ends_its_thread() {
+        let (reader, recvs, closed) = FakeReader::new(false);
+        let opened = AtomicBool::new(false);
+        let error = WinDivertTun::start(
+            || Ok(reader),
+            || {
+                // Let the capture thread block in recv first.
+                while recvs.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                opened.store(true, Ordering::SeqCst);
+                failed_injector_open()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(opened.load(Ordering::SeqCst));
+        assert_eq!(error.to_string(), "injected injector open failure");
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_injector_open_ends_a_capture_thread_blocked_on_a_full_queue() {
+        let (reader, recvs, closed) = FakeReader::new(true);
+        let error = WinDivertTun::start(
+            || Ok(reader),
+            || {
+                // The queue is full and the thread waits to send one more.
+                while recvs.load(Ordering::SeqCst) <= super::super::DRIVER_QUEUE_LEN {
+                    std::thread::yield_now();
+                }
+                failed_injector_open()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "injected injector open failure");
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_capture_open_starts_nothing() {
+        let injector_opened = AtomicBool::new(false);
+        let result = WinDivertTun::start::<FakeReader>(
+            || Err(io::Error::other("injected capture open failure")),
+            || {
+                injector_opened.store(true, Ordering::SeqCst);
+                failed_injector_open()
+            },
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "injected capture open failure"
+        );
+        assert!(!injector_opened.load(Ordering::SeqCst));
     }
 }

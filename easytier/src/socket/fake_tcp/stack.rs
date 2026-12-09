@@ -170,12 +170,26 @@ fn envelope_header(data: &[u8], fec: bool) -> Option<(usize, Envelope)> {
     }
 }
 
+/// Furthest ahead of the newest id an id may move the window at once. One
+/// spoofed id could otherwise carry the window so far that every real id
+/// after it counted as already delivered.
+const REDUNDANT_MAX_JUMP: u32 = 4 * REDUNDANT_WINDOW;
+/// Ids outside the window in a row, each near the one before, after which
+/// the window moves to them: how a real stream comes back after an outage
+/// longer than [`REDUNDANT_MAX_JUMP`] ids, or after a spoofed id moved the
+/// window away from it.
+const REDUNDANT_RESYNC: u32 = 8;
+
 /// Accepts each redundant datagram id once. Ids that fall behind the newest
-/// by a full window count as already delivered.
+/// by a full window count as already delivered. Ids further ahead than
+/// [`REDUNDANT_MAX_JUMP`] are refused and leave the window where it is,
+/// until [`REDUNDANT_RESYNC`] ids outside it in a row agree on a new place.
 #[derive(Default)]
 pub(super) struct RedundantWindow {
     newest: Option<u32>,
     seen: [u64; (REDUNDANT_WINDOW / 64) as usize],
+    /// The last id outside the window, and how many came in a row near it.
+    outside: Option<(u32, u32)>,
 }
 
 impl RedundantWindow {
@@ -204,6 +218,10 @@ impl RedundantWindow {
             return true;
         };
         let ahead = id.wrapping_sub(newest) as i32;
+        if ahead > REDUNDANT_MAX_JUMP as i32 || ahead <= -(REDUNDANT_WINDOW as i32) {
+            return self.outside_window(id);
+        }
+        self.outside = None;
         if ahead > 0 {
             if ahead as u32 >= REDUNDANT_WINDOW {
                 self.seen = Default::default();
@@ -217,9 +235,32 @@ impl RedundantWindow {
             self.seen[word] |= mask;
             return true;
         }
-        if newest.wrapping_sub(id) >= REDUNDANT_WINDOW || self.seen[word] & mask != 0 {
+        if self.seen[word] & mask != 0 {
             return false;
         }
+        self.seen[word] |= mask;
+        true
+    }
+
+    /// An id too far ahead or behind for the window. It is refused unless it
+    /// completes a run of such ids that moves the window to it.
+    fn outside_window(&mut self, id: u32) -> bool {
+        let run = match self.outside {
+            Some((last, run))
+                if (id.wrapping_sub(last) as i32).unsigned_abs() < REDUNDANT_WINDOW =>
+            {
+                run + 1
+            }
+            _ => 1,
+        };
+        if run < REDUNDANT_RESYNC {
+            self.outside = Some((id, run));
+            return false;
+        }
+        self.outside = None;
+        self.seen = Default::default();
+        self.newest = Some(id);
+        let (word, mask) = Self::slot(id);
         self.seen[word] |= mask;
         true
     }
@@ -1281,6 +1322,58 @@ mod tests {
         assert!(!window.accept(start.wrapping_add(2)));
         assert!(window.accept(newest.wrapping_add(REDUNDANT_WINDOW * 3)));
         assert!(!window.accept(newest));
+    }
+
+    #[test]
+    fn a_spoofed_far_id_does_not_move_the_redundant_window() {
+        let mut window = RedundantWindow::default();
+        for id in 0..100 {
+            assert!(window.accept(id));
+        }
+        // Spoofed ids too far ahead are refused and move nothing.
+        assert!(!window.accept(0x8000_0000));
+        assert!(!window.accept(99 + REDUNDANT_MAX_JUMP + 1));
+        assert_eq!(window.newest(), Some(99));
+        for id in 100..200 {
+            assert!(window.accept(id));
+        }
+        assert!(!window.accept(150));
+
+        // A spoofed id within reach still moves the window. The real ids it
+        // left behind bring the window back after REDUNDANT_RESYNC of them.
+        assert!(window.accept(199 + REDUNDANT_MAX_JUMP));
+        for id in 200..200 + REDUNDANT_RESYNC - 1 {
+            assert!(!window.accept(id));
+        }
+        assert!(window.accept(200 + REDUNDANT_RESYNC - 1));
+        assert_eq!(window.newest(), Some(200 + REDUNDANT_RESYNC - 1));
+        for id in 200 + REDUNDANT_RESYNC..300 {
+            assert!(window.accept(id));
+        }
+
+        // A real stream back after an outage longer than the reach loses
+        // the first REDUNDANT_RESYNC - 1 ids.
+        let back = 300 + 10 * REDUNDANT_MAX_JUMP;
+        for id in back..back + REDUNDANT_RESYNC - 1 {
+            assert!(!window.accept(id));
+        }
+        assert!(window.accept(back + REDUNDANT_RESYNC - 1));
+        assert!(window.accept(back + REDUNDANT_RESYNC));
+
+        // Spoofed ids between real ones never add up to a run, nor do ids
+        // that lie far apart.
+        let mut id = back + REDUNDANT_RESYNC + 1;
+        for spoof in 0..4 * REDUNDANT_RESYNC {
+            assert!(!window.accept(id.wrapping_add(0x4000_0000 + spoof)));
+            assert!(window.accept(id));
+            id += 1;
+        }
+        for spoof in 1..=4 * REDUNDANT_RESYNC {
+            assert!(!window.accept(id.wrapping_add(spoof * 0x0100_0000)));
+        }
+        assert_eq!(window.newest(), Some(id - 1));
+        assert!(!window.accept(id - 1));
+        assert!(window.accept(id));
     }
 
     #[derive(Default)]

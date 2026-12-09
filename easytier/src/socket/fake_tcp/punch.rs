@@ -6,8 +6,8 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -26,6 +26,120 @@ use super::{FakeTcpSocket, faketcp_transport_label, packet::*, stack};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const PENDING_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_PENDING: usize = 128;
+/// Data frames one unclaimed passive flow may buffer. Anyone who can spoof a
+/// SYN opens a pending flow; a real peer's flow is claimed by accept within
+/// milliseconds of its handshake and buffers without this cap from then on.
+const MAX_PENDING_FLOW_FRAMES: usize = 16;
+/// Bytes all unclaimed passive flows of the process may buffer together.
+const MAX_PENDING_BYTES: usize = 4 << 20;
+/// After the handshake an inbound RST or FIN closes the flow only when its
+/// sequence number lies within this distance of the peer's next sequence
+/// number, or where the peer's kernel decoy sends its FIN or RST (RFC 5961:
+/// an off-path spoofer has to guess it). Only data that starts inside this
+/// distance ahead moves the peer's next sequence number on.
+const CLOSE_WINDOW: u32 = 256 * 1024;
+
+/// Accounts for the frames that unclaimed passive flows buffer, across every
+/// capture of the process. Frames over a cap are dropped and counted.
+struct PendingBudget {
+    limit: usize,
+    bytes: AtomicUsize,
+    dropped: AtomicU64,
+    reported_dropped: AtomicU64,
+    #[cfg(test)]
+    peak: AtomicUsize,
+}
+
+impl PendingBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            reported_dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    fn global() -> Arc<Self> {
+        static GLOBAL: LazyLock<Arc<PendingBudget>> =
+            LazyLock::new(|| Arc::new(PendingBudget::new(MAX_PENDING_BYTES)));
+        GLOBAL.clone()
+    }
+
+    fn try_reserve(&self, length: usize) -> bool {
+        let reserved = self
+            .bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                bytes
+                    .checked_add(length)
+                    .filter(|total| *total <= self.limit)
+            });
+        #[cfg(test)]
+        if let Ok(previous) = reserved {
+            self.peak.fetch_max(previous + length, Ordering::AcqRel);
+        }
+        reserved.is_ok()
+    }
+
+    fn release(&self, length: usize) {
+        self.bytes.fetch_sub(length, Ordering::AcqRel);
+    }
+
+    /// Warns when frames were dropped since the last report.
+    fn report_drop_growth(&self) {
+        let total = self.dropped.load(Ordering::Relaxed);
+        let previous = self.reported_dropped.swap(total, Ordering::Relaxed);
+        if total > previous {
+            tracing::warn!(
+                pending_cap_drops = total,
+                new_pending_cap_drops = total - previous,
+                "FakeTCP unclaimed flows dropped frames over the pending buffer caps"
+            );
+        }
+    }
+}
+
+/// What one unclaimed passive flow holds of the [`PendingBudget`]. Claiming
+/// the flow or dropping it returns the bytes.
+struct PendingCharge {
+    budget: Arc<PendingBudget>,
+    frames: usize,
+    bytes: usize,
+}
+
+impl PendingCharge {
+    fn new(budget: Arc<PendingBudget>) -> Self {
+        Self {
+            budget,
+            frames: 0,
+            bytes: 0,
+        }
+    }
+
+    fn try_add(&mut self, length: usize) -> bool {
+        if self.frames >= MAX_PENDING_FLOW_FRAMES || !self.budget.try_reserve(length) {
+            self.budget.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.frames += 1;
+        self.bytes += length;
+        true
+    }
+
+    fn remove(&mut self, length: usize) {
+        self.frames -= 1;
+        self.bytes -= length;
+        self.budget.release(length);
+    }
+}
+
+impl Drop for PendingCharge {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
 
 /// Linux BPF and Windows WinDivert only: the macOS punch driver is not part
 /// of Giga's import (see `netfilter::create_punch_tun`).
@@ -172,6 +286,15 @@ struct Flow {
     /// Data packets discarded because the per-flow receive queue was full.
     queue_full_drops: AtomicU64,
     reported_queue_full_drops: AtomicU64,
+    /// Set while the flow is an unclaimed passive flow.
+    pending: Mutex<Option<PendingCharge>>,
+    /// Data packets discarded over the pending buffer caps.
+    pending_cap_drops: AtomicU64,
+    /// The peer's next sequence number, as far as in-window data shows. Set
+    /// from the handshake on the first segment after it.
+    receive_next: Mutex<Option<u32>>,
+    /// Inbound RST or FIN segments ignored as outside [`CLOSE_WINDOW`].
+    ignored_closes: AtomicU64,
     local: SocketAddr,
     remote: SocketAddr,
     created: Instant,
@@ -184,6 +307,27 @@ impl Flow {
         remote: SocketAddr,
         mac: Option<MacAddr>,
     ) -> Arc<Self> {
+        Self::with_charge(tun, local, remote, mac, None)
+    }
+
+    /// A passive flow that waits for accept to claim it.
+    fn unclaimed(
+        tun: Arc<dyn stack::Tun>,
+        local: SocketAddr,
+        remote: SocketAddr,
+        mac: Option<MacAddr>,
+        budget: Arc<PendingBudget>,
+    ) -> Arc<Self> {
+        Self::with_charge(tun, local, remote, mac, Some(PendingCharge::new(budget)))
+    }
+
+    fn with_charge(
+        tun: Arc<dyn stack::Tun>,
+        local: SocketAddr,
+        remote: SocketAddr,
+        mac: Option<MacAddr>,
+        charge: Option<PendingCharge>,
+    ) -> Arc<Self> {
         let (socket, sender) = stack::Socket::capturing(tun, local, remote, mac);
         Arc::new(Self {
             handshake: watch::channel(Handshake::default()).0,
@@ -191,10 +335,20 @@ impl Flow {
             sender: Mutex::new(Some(sender)),
             queue_full_drops: AtomicU64::new(0),
             reported_queue_full_drops: AtomicU64::new(0),
+            pending: Mutex::new(charge),
+            pending_cap_drops: AtomicU64::new(0),
+            receive_next: Mutex::new(None),
+            ignored_closes: AtomicU64::new(0),
             local,
             remote,
             created: Instant::now(),
         })
+    }
+
+    /// Accept owns the flow from now on: its frames stop counting against
+    /// the pending caps.
+    fn release_pending(&self) {
+        self.pending.lock().unwrap().take();
     }
 
     /// Warns when the receive queue discarded packets since the last report.
@@ -219,7 +373,42 @@ impl Flow {
         self.sender.lock().unwrap().take();
     }
 
+    /// Moves the peer's next sequence number on with in-window data and says
+    /// whether an inbound segment goes on. Before the handshake completes
+    /// every segment does, and any RST or FIN fails it.
+    fn accept_inbound(&self, packet: &Bytes) -> bool {
+        let Some(initial) = self.handshake.borrow().initial else {
+            return true;
+        };
+        let Some((_, _, _, tcp)) = parse_ip_packet(packet) else {
+            return true;
+        };
+        let seq = tcp.seq_number().0 as u32;
+        let mut next = self.receive_next.lock().unwrap();
+        let next = next.get_or_insert(initial.ack);
+        if tcp.rst() || tcp.fin() {
+            // The kernel decoy never sends data: its FIN carries the
+            // sequence number right after its SYN, a RST after that FIN one
+            // more.
+            let decoy = seq.wrapping_sub(initial.ack) < 2;
+            let near = (seq.wrapping_sub(*next) as i32).unsigned_abs() < CLOSE_WINDOW;
+            if !decoy && !near {
+                self.ignored_closes.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return true;
+        }
+        let length = tcp.payload().len() as u32;
+        if !tcp.syn() && length != 0 && seq.wrapping_sub(*next) < CLOSE_WINDOW {
+            *next = seq.wrapping_add(length);
+        }
+        true
+    }
+
     fn receive(&self, packet: Bytes, outbound: bool) {
+        if !outbound && !self.accept_inbound(&packet) {
+            return;
+        }
         self.handshake
             .send_modify(|state| state.observe(&packet, outbound));
         if self.handshake.borrow().failed {
@@ -231,13 +420,28 @@ impl Flow {
         let Some((_, _, _, tcp)) = parse_ip_packet(&packet) else {
             return;
         };
-        if !outbound
-            && !tcp.syn()
-            && !tcp.payload().is_empty()
-            && let Some(sender) = self.sender.lock().unwrap().as_ref()
-            && matches!(sender.try_send(packet), Err(flume::TrySendError::Full(_)))
+        if outbound || tcp.syn() || tcp.payload().is_empty() {
+            return;
+        }
+        let sender = self.sender.lock().unwrap();
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        let length = packet.len();
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(charge) = pending.as_mut()
+            && !charge.try_add(length)
         {
-            self.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+            self.pending_cap_drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Err(error) = sender.try_send(packet) {
+            if matches!(error, flume::TrySendError::Full(_)) {
+                self.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(charge) = pending.as_mut() {
+                charge.remove(length);
+            }
         }
     }
 
@@ -283,6 +487,8 @@ impl Drop for Flow {
             local_addr = %self.local,
             remote_addr = %self.remote,
             flow_queue_full_drops = self.queue_full_drops.load(Ordering::Relaxed),
+            flow_pending_cap_drops = self.pending_cap_drops.load(Ordering::Relaxed),
+            flow_ignored_closes = self.ignored_closes.load(Ordering::Relaxed),
             "FakeTCP flow receive stats"
         );
     }
@@ -316,6 +522,16 @@ impl Capture {
         local: SocketAddr,
         mac: Option<MacAddr>,
         remote: Option<SocketAddr>,
+    ) -> (Arc<Self>, Option<Arc<Flow>>) {
+        Self::with_budget(tun, local, mac, remote, PendingBudget::global())
+    }
+
+    fn with_budget(
+        tun: Arc<dyn stack::Tun>,
+        local: SocketAddr,
+        mac: Option<MacAddr>,
+        remote: Option<SocketAddr>,
+        budget: Arc<PendingBudget>,
     ) -> (Arc<Self>, Option<Arc<Flow>>) {
         let active = remote.map(|remote| Flow::new(tun.clone(), local, remote, mac));
         let state = Arc::new(Mutex::new(CaptureState::default()));
@@ -351,6 +567,7 @@ impl Capture {
                     {
                         flow.report_queue_full_growth();
                     }
+                    budget.report_drop_growth();
                     last_stats = Instant::now();
                 }
                 let packet = buf.freeze();
@@ -402,7 +619,8 @@ impl Capture {
                         && !tcp.ack()
                         && state.pending.len() < MAX_PENDING
                     {
-                        let flow = Flow::new(reader_tun.clone(), local, peer, mac);
+                        let flow =
+                            Flow::unclaimed(reader_tun.clone(), local, peer, mac, budget.clone());
                         state.flows.insert(peer, Arc::downgrade(&flow));
                         state.pending.insert(peer, flow.clone());
                         Some(flow)
@@ -434,12 +652,14 @@ impl Capture {
                 "FakeTCP capture closed",
             ));
         }
-        state.pending.remove(&remote).ok_or_else(|| {
+        let flow = state.pending.remove(&remote).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "FakeTCP accept has no captured SYN",
             )
-        })
+        })?;
+        flow.release_pending();
+        Ok(flow)
     }
 }
 
@@ -765,6 +985,9 @@ mod tests {
     struct MockTun {
         receive: flume::Receiver<Bytes>,
         sent: Mutex<Vec<Bytes>>,
+        /// Calls to recv: the reader handled every earlier packet once it
+        /// asks for the next.
+        recvs: AtomicUsize,
     }
 
     impl MockTun {
@@ -774,15 +997,28 @@ mod tests {
                 Arc::new(Self {
                     receive,
                     sent: Mutex::new(Vec::new()),
+                    recvs: AtomicUsize::new(0),
                 }),
                 send,
             )
+        }
+
+        /// Waits until the capture reader handled `packets` packets.
+        async fn handled(&self, packets: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.recvs.load(Ordering::Acquire) <= packets {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
 
     #[async_trait::async_trait]
     impl stack::Tun for MockTun {
         async fn recv(&self, output: &mut BytesMut) -> io::Result<usize> {
+            self.recvs.fetch_add(1, Ordering::AcqRel);
             let packet = self
                 .receive
                 .recv_async()
@@ -892,6 +1128,124 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(capture.claim(remote).is_err());
         socket.try_send(b"response").unwrap();
+    }
+
+    fn packet_from(peer: SocketAddr, seq: u32, flags: u8, payload: Option<&[u8]>) -> Bytes {
+        build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            peer,
+            "192.0.2.2:20000".parse().unwrap(),
+            seq,
+            0,
+            flags,
+            payload,
+        )
+    }
+
+    #[tokio::test]
+    async fn spoofed_syn_flood_stays_within_the_pending_buffer_caps() {
+        let (tun, send) = MockTun::new();
+        let limit = 64 * 1024;
+        let budget = Arc::new(PendingBudget::new(limit));
+        let (capture, _) = Capture::with_budget(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            None,
+            None,
+            budget.clone(),
+        );
+        let payload = vec![0x5a; 1200];
+        let frame_len = packet_from("198.51.100.7:1".parse().unwrap(), 0, 0, Some(&payload)).len();
+        let frames_per_flow = 4 * MAX_PENDING_FLOW_FRAMES;
+        let peers = (0..MAX_PENDING + 8)
+            .map(|index| SocketAddr::new("198.51.100.7".parse().unwrap(), 30_000 + index as u16))
+            .collect::<Vec<_>>();
+        let mut sent = 0;
+        for &peer in &peers {
+            send.send(packet_from(peer, 1000, TCP_FLAG_SYN, None))
+                .unwrap();
+            for frame in 0..frames_per_flow as u32 {
+                let seq = 1001 + frame * payload.len() as u32;
+                send.send(packet_from(peer, seq, TCP_FLAG_ACK, Some(&payload)))
+                    .unwrap();
+            }
+            sent += 1 + frames_per_flow;
+        }
+        tun.handled(sent).await;
+
+        let first = {
+            let state = capture.state.lock().unwrap();
+            // SYNs over MAX_PENDING open nothing, so their frames are ignored.
+            assert_eq!(state.pending.len(), MAX_PENDING);
+            let mut admitted = 0;
+            let mut charged = 0;
+            for flow in state.pending.values() {
+                let charge = flow.pending.lock().unwrap();
+                let charge = charge.as_ref().unwrap();
+                let queued = flow.sender.lock().unwrap().as_ref().unwrap().len();
+                assert!(charge.frames <= MAX_PENDING_FLOW_FRAMES);
+                assert_eq!(queued, charge.frames);
+                assert_eq!(charge.bytes, charge.frames * frame_len);
+                admitted += charge.frames;
+                charged += charge.bytes;
+            }
+            let bytes = budget.bytes.load(Ordering::Acquire);
+            assert_eq!(bytes, charged);
+            assert!(bytes <= limit);
+            assert!(budget.peak.load(Ordering::Acquire) <= limit);
+            // The byte cap, not the flow count, bounds what was buffered.
+            assert_eq!(admitted, limit / frame_len);
+            let dropped = budget.dropped.load(Ordering::Acquire);
+            assert_eq!(dropped as usize, MAX_PENDING * frames_per_flow - admitted);
+            let flow_drops: u64 = state
+                .pending
+                .values()
+                .map(|flow| flow.pending_cap_drops.load(Ordering::Acquire))
+                .sum();
+            assert_eq!(flow_drops, dropped);
+            // The first flow filled up to the per-flow cap and no further.
+            let first = &state.pending[&peers[0]];
+            assert_eq!(
+                first.pending.lock().unwrap().as_ref().unwrap().frames,
+                MAX_PENDING_FLOW_FRAMES
+            );
+            first.pending_cap_drops.load(Ordering::Acquire)
+        };
+        assert_eq!(first as usize, frames_per_flow - MAX_PENDING_FLOW_FRAMES);
+
+        // Accept claims the flow: its bytes go back to the budget and it
+        // buffers past the pending cap from then on.
+        let before = budget.bytes.load(Ordering::Acquire);
+        let claimed = capture.claim(peers[0]).unwrap();
+        assert!(claimed.pending.lock().unwrap().is_none());
+        assert_eq!(
+            budget.bytes.load(Ordering::Acquire),
+            before - MAX_PENDING_FLOW_FRAMES * frame_len
+        );
+        for frame in 0..frames_per_flow as u32 {
+            let seq = 100_000 + frame * payload.len() as u32;
+            send.send(packet_from(peers[0], seq, TCP_FLAG_ACK, Some(&payload)))
+                .unwrap();
+        }
+        sent += frames_per_flow;
+        tun.handled(sent).await;
+        assert_eq!(
+            claimed.sender.lock().unwrap().as_ref().unwrap().len(),
+            MAX_PENDING_FLOW_FRAMES + frames_per_flow
+        );
+        // Unclaimed flows return their bytes when they go.
+        capture.state.lock().unwrap().pending.clear();
+        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn the_process_pending_budget_uses_the_byte_cap() {
+        assert_eq!(PendingBudget::global().limit, MAX_PENDING_BYTES);
+        assert!(Arc::ptr_eq(
+            &PendingBudget::global(),
+            &PendingBudget::global()
+        ));
     }
 
     #[tokio::test]
@@ -1640,6 +1994,97 @@ mod tests {
         })
         .await
         .expect("capture cancellation must release driver");
+    }
+
+    /// An established active flow. The peer's next sequence number is 11.
+    async fn established_flow() -> (
+        Arc<MockTun>,
+        flume::Sender<Bytes>,
+        Arc<Capture>,
+        Arc<Flow>,
+        stack::Socket,
+    ) {
+        let (tun, send) = MockTun::new();
+        let (capture, flow) = Capture::new(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            None,
+            Some("192.0.2.1:10000".parse().unwrap()),
+        );
+        let flow = flow.unwrap();
+        send.send(outgoing(89, 0, TCP_FLAG_SYN)).unwrap();
+        send.send(packet(10, 90, TCP_FLAG_SYN | TCP_FLAG_ACK, None))
+            .unwrap();
+        let socket = flow.established().await.unwrap();
+        (tun, send, capture, flow, socket)
+    }
+
+    #[tokio::test]
+    async fn established_flow_ignores_out_of_window_rst_and_fin() {
+        let (tun, send, _capture, flow, socket) = established_flow().await;
+        let first = envelope(b"first");
+        send.send(packet(11, 90, TCP_FLAG_ACK, Some(&first)))
+            .unwrap();
+        let next = 11 + first.len() as u32;
+        // Spoofed with guessed sequence numbers: far ahead, far behind, just
+        // outside the window, and data far ahead followed by a RST that
+        // would only fit if that data had carried the window along.
+        let far = next.wrapping_add(0x4000_0000);
+        let spoofed = envelope(b"spoofed");
+        for segment in [
+            packet(far, 90, TCP_FLAG_RST, None),
+            packet(
+                next.wrapping_sub(0x4000_0000),
+                90,
+                TCP_FLAG_FIN | TCP_FLAG_ACK,
+                None,
+            ),
+            packet(next.wrapping_add(CLOSE_WINDOW), 90, TCP_FLAG_RST, None),
+            packet(far, 90, TCP_FLAG_ACK, Some(&spoofed)),
+            packet(
+                far.wrapping_add(spoofed.len() as u32),
+                90,
+                TCP_FLAG_RST,
+                None,
+            ),
+        ] {
+            send.send(segment).unwrap();
+        }
+        tun.handled(8).await;
+        assert!(!flow.handshake.borrow().failed);
+        assert!(socket.validate_write(1).is_ok());
+        assert_eq!(flow.ignored_closes.load(Ordering::Relaxed), 4);
+        assert_eq!(*flow.receive_next.lock().unwrap(), Some(next));
+
+        // The peer's own RST carries its next sequence number.
+        send.send(packet(next, 90, TCP_FLAG_RST, None)).unwrap();
+        tun.handled(9).await;
+        assert!(flow.handshake.borrow().failed);
+        assert!(flow.sender.lock().unwrap().is_none());
+        assert!(socket.validate_write(1).is_err());
+    }
+
+    #[tokio::test]
+    async fn decoy_fin_closes_after_data_moved_the_window_on() {
+        let (tun, send, _capture, flow, socket) = established_flow().await;
+        let large = envelope(&[7; 60_000]);
+        let mut seq = 11_u32;
+        for _ in 0..6 {
+            send.send(packet(seq, 90, TCP_FLAG_ACK, Some(&large)))
+                .unwrap();
+            seq += large.len() as u32;
+        }
+        tun.handled(8).await;
+        assert_eq!(*flow.receive_next.lock().unwrap(), Some(seq));
+        assert!(seq - 11 > CLOSE_WINDOW);
+        assert!(socket.validate_write(1).is_ok());
+        // The peer's kernel decoy never sends data, so its FIN sits right
+        // after its SYN, far behind the raw data.
+        send.send(packet(11, 90, TCP_FLAG_FIN | TCP_FLAG_ACK, None))
+            .unwrap();
+        tun.handled(9).await;
+        assert!(flow.handshake.borrow().failed);
+        assert!(socket.validate_write(1).is_err());
     }
 
     #[test]
