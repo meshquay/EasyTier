@@ -1732,6 +1732,49 @@ impl PeerManagerCore {
         }
     }
 
+    /// Giga: the hole-punch form of [`Self::check_direct_tcp_entitlement`],
+    /// for the caller of a TCP, FakeTCP or UDP hole-punch RPC and for the
+    /// target of a punch.
+    ///
+    /// The caller id of a peer RPC is written by the sender, so a made-up id
+    /// must not pass for "not a credential peer". Here an id is refused
+    /// unless this node knows the peer through a direct link or a route
+    /// entry, and a credential peer is refused when this node cannot see its
+    /// key. A known peer that is not a credential peer (an admin) is allowed;
+    /// a known credential peer needs the entitlement as in
+    /// `check_direct_tcp_entitlement`. This node's own id is refused.
+    ///
+    /// A caller that forges the id of another known, entitled peer still
+    /// passes; link admission (`ensure_direct_tcp_admission`, bound to the
+    /// Noise handshake key) is the binding check.
+    pub async fn check_hole_punch_entitlement(&self, peer_id: PeerId) -> bool {
+        if peer_id == self.my_peer_id {
+            return false;
+        }
+        let route_info = self.route.get_peer_info(peer_id).await;
+        let directly_linked = self.peers.get_peer_by_id(peer_id).is_some();
+        if route_info.is_none() && !directly_linked {
+            return false;
+        }
+        let is_credential_peer = matches!(
+            self.peers.get_peer_identity_type(peer_id),
+            Some(PeerIdentityType::Credential)
+        ) || route_info
+            .as_ref()
+            .and_then(|info| info.feature_flag.as_ref())
+            .is_some_and(|flags| flags.is_credential_peer);
+        if is_credential_peer {
+            let key_known = self.peers.get_peer_public_key(peer_id).is_some()
+                || route_info
+                    .as_ref()
+                    .is_some_and(|info| !info.noise_static_pubkey.is_empty());
+            if !key_known {
+                return false;
+            }
+        }
+        self.check_direct_tcp_entitlement(peer_id).await
+    }
+
     /// Giga: whether the credential behind Noise static key `peer_pubkey` in
     /// `network_name` (this node's network or a foreign network it serves)
     /// grants direct TCP. This is the check applied when a link is admitted.

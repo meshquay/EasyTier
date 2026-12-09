@@ -87,9 +87,14 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     }
 }
 
+#[async_trait]
 impl UdpHolePunchRpcSource for PeerManagerCore {
     fn local_peer_id(&self) -> PeerId {
         PeerManagerCore::my_peer_id(self)
+    }
+
+    async fn hole_punch_caller_entitled(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::check_hole_punch_entitlement(self, peer_id).await
     }
 
     fn rpc_stub(
@@ -167,7 +172,7 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         for route in self.list_route_snapshots().await {
             // Giga (S3): a peer without the direct-TCP entitlement is no
             // candidate for TCP or FakeTCP punching at all.
-            if !PeerManagerCore::check_direct_tcp_entitlement(self, route.peer_id).await {
+            if !PeerManagerCore::check_hole_punch_entitlement(self, route.peer_id).await {
                 continue;
             }
             candidates.push(TcpPunchCandidate {
@@ -190,8 +195,10 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         candidates
     }
 
+    /// The hole-punch form of the check: unknown peer ids and this node's
+    /// own id are refused too, since an RPC caller id is sender-written.
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
-        PeerManagerCore::check_direct_tcp_entitlement(self, peer_id).await
+        PeerManagerCore::check_hole_punch_entitlement(self, peer_id).await
     }
 
     fn rpc_stub(
@@ -275,7 +282,7 @@ mod tests {
         wait_until("A to learn both credential peers' groups", || {
             let a = a.clone();
             async move {
-                a.check_direct_tcp_entitlement(d_id).await
+                a.check_hole_punch_entitlement(d_id).await
                     && a.get_route()
                         .get_peer_groups(c_id)
                         .iter()
@@ -283,7 +290,7 @@ mod tests {
             }
         })
         .await;
-        assert!(!a.check_direct_tcp_entitlement(c_id).await);
+        assert!(!a.check_hole_punch_entitlement(c_id).await);
 
         let candidates: Vec<PeerId> = TcpHolePunchPeerSource::candidates(&*a)
             .await
