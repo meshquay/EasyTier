@@ -125,3 +125,161 @@ pub(crate) trait HolePunchTunnelSink: Send + Sync + 'static {
         origin: PeerConnectionOrigin,
     ) -> anyhow::Result<()>;
 }
+
+/// Giga (ft3d): the error text of a hole-punch RPC refused because the caller
+/// id it names is not the sender the transport proved. Not
+/// `InvalidServiceKey`, so the initiator does not blacklist this node.
+pub(crate) const PUNCH_CALLER_ID_MISMATCH: &str =
+    "hole punch caller id does not match the authenticated sender";
+
+/// Giga (ft3d): lets a warning about one peer through at most once per
+/// [`PeerWarnLimiter::INTERVAL`], so a member cannot fill the log with
+/// refused requests. The refusals themselves are still counted.
+#[derive(Default)]
+pub(crate) struct PeerWarnLimiter {
+    last: Mutex<BTreeMap<PeerId, Instant>>,
+}
+
+impl PeerWarnLimiter {
+    pub(crate) const INTERVAL: Duration = Duration::from_secs(60);
+    /// Peers remembered at most; past it, warnings wait for old entries.
+    const MAX_PEERS: usize = 1024;
+
+    /// Whether a warning about `peer_id` may be logged now.
+    pub(crate) fn allow(&self, peer_id: PeerId) -> bool {
+        self.allow_at(peer_id, Instant::now())
+    }
+
+    fn allow_at(&self, peer_id: PeerId, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap();
+        if let Some(at) = last.get(&peer_id)
+            && now.saturating_duration_since(*at) < Self::INTERVAL
+        {
+            return false;
+        }
+        if last.len() >= Self::MAX_PEERS && !last.contains_key(&peer_id) {
+            last.retain(|_, at| now.saturating_duration_since(*at) < Self::INTERVAL);
+            if last.len() >= Self::MAX_PEERS {
+                return false;
+            }
+        }
+        last.insert(peer_id, now);
+        true
+    }
+}
+
+/// Giga (ft3d): the caller of a hole-punch RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PunchCaller {
+    /// The id the request names (`RpcPacket.from_peer`), written by the sender.
+    pub(crate) id: PeerId,
+    /// Whether the secure-mode transport proved that `id` sent the request
+    /// (`BaseController::authenticated_peer_id`): the direct link peer, or the
+    /// peer whose end-to-end relay session decrypted it.
+    pub(crate) authenticated: bool,
+}
+
+/// Giga (ft3d): why a hole-punch RPC caller was refused before any
+/// entitlement check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PunchCallerRefusal {
+    /// The request names no caller (not a peer RPC).
+    Unknown,
+    /// The transport proved a sender other than the id the request names.
+    Mismatch {
+        named: PeerId,
+        authenticated: PeerId,
+    },
+}
+
+/// Giga (ft3d): binds the caller id a hole-punch RPC names to the sender the
+/// transport proved.
+///
+/// A proved sender that differs from the named id is a forged id: refused. A
+/// request with no proved sender (a relayed plaintext packet, a network
+/// without secure mode) keeps the named id, unauthenticated: plain TCP and UDP
+/// punching serve it as 2.6.3 did, and FakeTCP does not.
+pub(crate) fn punch_caller(controller: &BaseController) -> Result<PunchCaller, PunchCallerRefusal> {
+    let Some(id) = controller.source_peer_id() else {
+        return Err(PunchCallerRefusal::Unknown);
+    };
+    match controller.authenticated_peer_id() {
+        Some(authenticated) if authenticated != id => Err(PunchCallerRefusal::Mismatch {
+            named: id,
+            authenticated,
+        }),
+        Some(_) => Ok(PunchCaller {
+            id,
+            authenticated: true,
+        }),
+        None => Ok(PunchCaller {
+            id,
+            authenticated: false,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod punch_caller_tests {
+    use super::*;
+
+    #[test]
+    fn peer_warn_limiter_lets_one_warning_per_peer_through_per_interval() {
+        let limiter = PeerWarnLimiter::default();
+        let start = Instant::now();
+        assert!(limiter.allow_at(7, start));
+        assert!(!limiter.allow_at(7, start + Duration::from_secs(59)));
+        assert!(limiter.allow_at(8, start + Duration::from_secs(1)));
+        assert!(limiter.allow_at(7, start + PeerWarnLimiter::INTERVAL));
+
+        // A flood of distinct ids is capped; old entries make room again.
+        let flood = PeerWarnLimiter::default();
+        for peer in 0..PeerWarnLimiter::MAX_PEERS as PeerId {
+            assert!(flood.allow_at(peer, start));
+        }
+        assert!(!flood.allow_at(1_000_000, start));
+        assert!(flood.allow_at(1_000_000, start + PeerWarnLimiter::INTERVAL));
+    }
+
+    fn controller(named: Option<PeerId>, authenticated: Option<PeerId>) -> BaseController {
+        let mut controller = BaseController::default();
+        if let Some(named) = named {
+            controller.set_peer_ids(named, 1);
+        }
+        controller.set_authenticated_peer_id(authenticated);
+        controller
+    }
+
+    #[test]
+    fn punch_caller_binds_the_named_id_to_the_authenticated_sender() {
+        assert_eq!(
+            punch_caller(&controller(Some(7), Some(7))),
+            Ok(PunchCaller {
+                id: 7,
+                authenticated: true
+            })
+        );
+        assert_eq!(
+            punch_caller(&controller(Some(7), None)),
+            Ok(PunchCaller {
+                id: 7,
+                authenticated: false
+            })
+        );
+        assert_eq!(
+            punch_caller(&controller(Some(7), Some(8))),
+            Err(PunchCallerRefusal::Mismatch {
+                named: 7,
+                authenticated: 8
+            })
+        );
+        assert_eq!(
+            punch_caller(&controller(None, Some(8))),
+            Err(PunchCallerRefusal::Unknown)
+        );
+        assert_eq!(
+            punch_caller(&controller(None, None)),
+            Err(PunchCallerRefusal::Unknown)
+        );
+    }
+}

@@ -1,7 +1,10 @@
 use std::{
     fmt,
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -17,7 +20,10 @@ use crate::{
         UdpHolePunchRuntime, UdpHolePunchServer as CoreUdpHolePunchServer, UdpHolePunchSignalError,
         UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpSymPunchLock,
     },
-    connectivity::stun::StunInfoProvider,
+    connectivity::{
+        hole_punch::{PUNCH_CALLER_ID_MISMATCH, PeerWarnLimiter, PunchCallerRefusal, punch_caller},
+        stun::StunInfoProvider,
+    },
     proto::{
         common::Void,
         peer_rpc::{
@@ -341,6 +347,11 @@ where
     /// Giga: decides who may call these RPCs. Weak because the peer source
     /// owns the RPC registry this endpoint is registered in.
     caller_gate: Weak<dyn UdpHolePunchRpcSource>,
+    /// Giga (ft3d): requests refused because the transport proved a sender
+    /// other than the caller id they name.
+    caller_id_mismatches: AtomicU64,
+    /// Giga (ft3d): at most one refusal warning per peer and minute.
+    warn_limiter: PeerWarnLimiter,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -356,7 +367,12 @@ where
         caller_gate: Weak<dyn UdpHolePunchRpcSource>,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner, caller_gate })
+        Arc::new(Self {
+            inner,
+            caller_gate,
+            caller_id_mismatches: AtomicU64::new(0),
+            warn_limiter: PeerWarnLimiter::default(),
+        })
     }
 
     /// Giga: every UDP hole-punch RPC checks its caller first, before a
@@ -364,13 +380,35 @@ where
     /// id this node does not know, an unentitled credential peer, and a gone
     /// peer source are all refused. Nothing is recorded against the named
     /// peer, so a forged id cannot get another peer blacklisted here.
+    ///
+    /// Giga (ft3d): an id that differs from the sender the secure-mode
+    /// transport proved is refused and counted. A request with no proved
+    /// sender (relayed plaintext) is served under the named id, as on 2.6.3.
     async fn ensure_caller_entitled(
         &self,
         controller: &BaseController,
     ) -> rpc_types::error::Result<PeerId> {
-        let Some(caller) = controller.source_peer_id() else {
-            tracing::warn!("udp hole punch rpc refused: caller peer id unknown");
-            return Err(anyhow::anyhow!("{UDP_PUNCH_CALLER_DENIED}: caller unknown").into());
+        let caller = match punch_caller(controller) {
+            Ok(caller) => caller.id,
+            Err(PunchCallerRefusal::Unknown) => {
+                tracing::warn!("udp hole punch rpc refused: caller peer id unknown");
+                return Err(anyhow::anyhow!("{UDP_PUNCH_CALLER_DENIED}: caller unknown").into());
+            }
+            Err(PunchCallerRefusal::Mismatch {
+                named,
+                authenticated,
+            }) => {
+                let refused = self.caller_id_mismatches.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.warn_limiter.allow(authenticated) {
+                    tracing::warn!(
+                        named,
+                        authenticated,
+                        refused,
+                        "udp hole punch rpc refused: caller id is not the authenticated sender"
+                    );
+                }
+                return Err(anyhow::anyhow!(PUNCH_CALLER_ID_MISMATCH).into());
+            }
         };
         let entitled = match self.caller_gate.upgrade() {
             Some(gate) => gate.hole_punch_caller_entitled(caller).await,
@@ -1229,5 +1267,102 @@ mod tests {
         drop(gate);
         assert_all_rpcs_denied(&endpoint, Some(7)).await;
         assert_eq!(runtime.calls(), 0);
+    }
+
+    /// Giga (ft3d): a caller named `named` whose request the transport proved
+    /// came from `authenticated` (`None`: relayed plaintext, nothing proved).
+    fn named_by(named: PeerId, authenticated: Option<PeerId>) -> BaseController {
+        let mut controller = caller(Some(named));
+        controller.set_authenticated_peer_id(authenticated);
+        controller
+    }
+
+    /// Giga (ft3d): all five UDP hole-punch RPCs refuse, before any work, a
+    /// request that names allowed peer 7 but that the transport proved came
+    /// from peer 8 (allowed too), and count it; the refusal is not
+    /// `InvalidServiceKey`. Peer 7's own authenticated request passes the
+    /// gate, and so does one with no authenticated sender (a relayed
+    /// plaintext request, served as on 2.6.3).
+    #[tokio::test]
+    async fn udp_punch_rpcs_refuse_a_caller_id_that_is_not_the_authenticated_sender() {
+        let runtime = Arc::new(CountingRuntime::default());
+        let gate = Arc::new(FixedCallers(vec![7, 8]));
+        let caller_gate: Weak<FixedCallers> = Arc::downgrade(&gate);
+        let endpoint = UdpHolePunchRpcEndpoint::new(
+            runtime.clone(),
+            runtime.clone(),
+            UdpSymPunchLock::default(),
+            runtime.clone(),
+            caller_gate,
+        );
+        let forged = || named_by(7, Some(8));
+        let results = [
+            UdpHolePunchRpc::select_punch_listener(
+                &*endpoint,
+                forged(),
+                SelectPunchListenerRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_cone(
+                &*endpoint,
+                forged(),
+                SendPunchPacketConeRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_hard_sym(
+                &*endpoint,
+                forged(),
+                SendPunchPacketHardSymRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_easy_sym(
+                &*endpoint,
+                forged(),
+                SendPunchPacketEasySymRequest::default(),
+            )
+            .await
+            .map(drop),
+            UdpHolePunchRpc::send_punch_packet_both_easy_sym(
+                &*endpoint,
+                forged(),
+                SendPunchPacketBothEasySymRequest::default(),
+            )
+            .await
+            .map(drop),
+        ];
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(PUNCH_CALLER_ID_MISMATCH),
+                "{error}"
+            );
+            assert!(!matches!(
+                error,
+                rpc_types::error::Error::InvalidServiceKey(..)
+            ));
+        }
+        assert_eq!(endpoint.caller_id_mismatches.load(Ordering::Relaxed), 5);
+        assert_eq!(runtime.calls(), 0);
+
+        // Authenticated as itself, or not authenticated at all: past the
+        // gate (the empty request now fails in parsing).
+        for controller in [named_by(7, Some(7)), named_by(7, None)] {
+            let error = UdpHolePunchRpc::send_punch_packet_hard_sym(
+                &*endpoint,
+                controller,
+                SendPunchPacketHardSymRequest::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                !error.to_string().contains(UDP_PUNCH_CALLER_DENIED)
+                    && !error.to_string().contains(PUNCH_CALLER_ID_MISMATCH),
+                "{error}"
+            );
+        }
+        assert_eq!(endpoint.caller_id_mismatches.load(Ordering::Relaxed), 5);
     }
 }
