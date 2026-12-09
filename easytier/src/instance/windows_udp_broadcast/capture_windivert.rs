@@ -76,7 +76,8 @@ impl WinDivertCaptureSocket {
             "opening WinDivert UDP broadcast capture backend"
         );
 
-        let flags = WinDivertFlags::default().set_sniff();
+        // The Giga client installs the driver service; never install one here.
+        let flags = WinDivertFlags::default().set_no_installs().set_sniff();
         let reader = WinDivert::network(&filter, 0, flags)
             .map_err(io::Error::other)
             .with_context(|| "failed to open WinDivert UDP broadcast capture")?;
