@@ -64,6 +64,10 @@ message AclPatch {
   optional acl.Acl acl = 1;
   repeated StringPatch tcp_whitelist = 2;
   repeated StringPatch udp_whitelist = 3;
+  // Giga: monotonic ACL revision. A patch whose revision is not newer than the
+  // applied one is not applied (repeat = idempotent, older = stale). Omitted
+  // means "applied revision + 1". An ACL patch must not carry other sections.
+  optional uint64 revision = 4;
 }
 
 message ProxyNetworkPatch {
@@ -87,7 +91,17 @@ message PatchConfigRequest {
   api.instance.InstanceIdentifier instance = 2;
 }
 
-message PatchConfigResponse {}
+// Giga: receipt of a config patch. For a patch without an ACL section,
+// `applied` is true and the ACL fields describe the ACL that stays in effect.
+message PatchConfigResponse {
+  bool applied = 1;
+  uint64 acl_requested_revision = 2;
+  uint64 acl_applied_revision = 3;
+  // Lowercase hex SHA-256 of the ACL, TCP whitelist and UDP whitelist in effect.
+  string acl_sha256 = 4;
+  // The requested ACL was rejected and the previous ACL stays in effect.
+  bool acl_rolled_back = 5;
+}
 
 message GetConfigRequest {
   api.instance.InstanceIdentifier instance = 1;
