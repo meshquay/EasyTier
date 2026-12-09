@@ -85,6 +85,20 @@ pub type Version = u32;
 // the cost (latency between two peers) is i32, i32::MAX is large enough.
 const AVOID_RELAY_COST: usize = i32::MAX as usize;
 
+/// Extra cost on every outgoing edge of a node that asks not to relay data.
+///
+/// A node that only avoids relaying, such as a relay whose whitelist leaves out
+/// its own network, still forwards. A node with `disable_relay_data` drops
+/// forwarded data, so its edges cost twice as much: when no direct path exists
+/// the route goes through a node that forwards instead of one that would drop it.
+fn avoid_relay_cost(flags: Option<crate::proto::common::PeerFeatureFlag>) -> usize {
+    match flags {
+        Some(flags) if flags.avoid_relay_data && flags.drops_relay_data => 2 * AVOID_RELAY_COST,
+        Some(flags) if flags.avoid_relay_data => AVOID_RELAY_COST,
+        _ => 0,
+    }
+}
+
 /// Check if `child` CIDR is a subset of `parent` CIDR.
 /// Returns true if `child` is contained within `parent`, or if they are equal.
 pub fn cidr_is_subset(child: &IpCidr, parent: &IpCidr) -> bool {
@@ -191,12 +205,8 @@ impl OspfRouteSnapshotLookup<'_> {
             .map(|entry| entry.connected_peers.iter().copied().collect())
     }
 
-    fn get_avoid_relay_data(&self, peer_id: PeerId) -> bool {
-        // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
-        self.peer_info(peer_id)
-            .and_then(|x| x.feature_flag)
-            .map(|x| x.avoid_relay_data)
-            .unwrap_or_default()
+    fn avoid_relay_cost(&self, peer_id: PeerId) -> usize {
+        avoid_relay_cost(self.peer_info(peer_id).and_then(|x| x.feature_flag))
     }
 }
 
@@ -329,18 +339,16 @@ impl OspfRouteTable {
             let connected_peers: BTreeSet<_> =
                 lookup.connected_peers(src_peer_id).unwrap_or_default();
 
-            // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
-            let peer_avoid_relay_data = lookup.get_avoid_relay_data(src_peer_id);
+            // if avoid relay, add a large value to all outgoing edges.
+            let avoid_relay_cost = lookup.avoid_relay_cost(src_peer_id);
 
             for dst_peer_id in connected_peers.iter() {
                 let Some(dst_node_idx) = peer_id_to_node_index.get(dst_peer_id) else {
                     continue;
                 };
 
-                let mut cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as usize;
-                if peer_avoid_relay_data {
-                    cost += AVOID_RELAY_COST;
-                }
+                let cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as usize
+                    + avoid_relay_cost;
 
                 graph.add_edge(*src_node_idx, *dst_node_idx, cost);
             }
@@ -390,11 +398,7 @@ impl OspfRouteTable {
             return;
         }
         let normalize_edge_cost = |e: petgraph::graph::EdgeReference<usize>| {
-            if *e.weight() >= AVOID_RELAY_COST {
-                AVOID_RELAY_COST + 1
-            } else {
-                1
-            }
+            *e.weight() / AVOID_RELAY_COST * AVOID_RELAY_COST + 1
         };
         // Step 1: first Dijkstra, compute shortest hop count.
         let path_len_map = dijkstra(graph, *start_node, None, normalize_edge_cost);
@@ -6520,5 +6524,60 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn data_goes_through_the_relay_not_a_node_that_drops_it() {
+        struct Latency;
+        impl crate::peers::route::RouteCostCalculatorInterface for Latency {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                match (src.min(dst), src.max(dst)) {
+                    (1, 3) => 9,
+                    (1, 4) => 44,
+                    (2, 3) => 61,
+                    (2, 4) => 52,
+                    _ => 30,
+                }
+            }
+        }
+        let flagged = |peer_id, drops_relay_data| {
+            let mut info = peer(peer_id);
+            info.info.feature_flag = Some(crate::proto::common::PeerFeatureFlag {
+                avoid_relay_data: true,
+                drops_relay_data,
+                ..Default::default()
+            });
+            info
+        };
+
+        // 1 is the viewer, 2 and 3 are hosts with a direct link between them,
+        // 4 is the relay, a regular member whose whitelist leaves out this
+        // network. Every node avoids relaying data; only the relay forwards it.
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                flagged(1, true),
+                flagged(2, true),
+                flagged(3, true),
+                flagged(4, false),
+            ],
+            conn_map: vec![
+                connected(1, [3, 4]),
+                connected(2, [3, 4]),
+                connected(3, [1, 2, 4]),
+                connected(4, [1, 2, 3]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy, &Latency);
+
+            let to_host = table.get_next_hop(2).unwrap();
+            assert_eq!(to_host.next_hop_peer_id, 4);
+            assert_eq!(to_host.path_latency, 44 + 52);
+            assert_eq!(table.get_next_hop(3).unwrap().next_hop_peer_id, 3);
+        }
     }
 }
