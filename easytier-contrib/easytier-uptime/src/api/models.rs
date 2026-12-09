@@ -220,7 +220,7 @@ impl From<entity::shared_nodes::Model> for NodeResponse {
             is_approved: node.is_approved,
             allow_relay: node.allow_relay,
             network_name: Some(node.network_name.clone()),
-            network_secret: Some(node.network_secret.clone()),
+            network_secret: None,
             created_at: node.created_at.into(),
             updated_at: node.updated_at.into(),
             address: format!("{}://{}:{}", node.protocol, node.host, node.port),
@@ -276,6 +276,42 @@ impl From<entity::health_records::Model> for HealthRecordResponse {
             error_message: Some(record.error_message),
             checked_at: record.checked_at.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeResponse;
+    use crate::db::entity::shared_nodes;
+
+    #[test]
+    fn node_response_redacts_network_secret() {
+        let now = chrono::Utc::now().fixed_offset();
+        let response = NodeResponse::from(shared_nodes::Model {
+            id: 1,
+            name: "node".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 11010,
+            protocol: "tcp".to_string(),
+            version: "2.7.1".to_string(),
+            allow_relay: false,
+            network_name: "network".to_string(),
+            network_secret: "super-secret-network-value".to_string(),
+            description: "test".to_string(),
+            max_connections: 100,
+            current_connections: 1,
+            is_active: true,
+            is_approved: true,
+            qq_number: String::new(),
+            wechat: String::new(),
+            mail: String::new(),
+            created_at: now,
+            updated_at: now,
+        });
+
+        assert_eq!(response.network_secret, None);
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(!json.contains("super-secret-network-value"));
     }
 }
 
