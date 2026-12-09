@@ -5632,3 +5632,177 @@ pub(crate) mod direct_tcp_entitlement_tests {
         admin.clear_resources().await;
     }
 }
+
+/// Giga 89537c2: a latency-first packet to a directly connected peer takes the
+/// least-cost gateway. The fix itself is upstream (#2358, `send_msg_internal`);
+/// its test was not carried into 2.7.1.
+#[cfg(test)]
+mod latency_first_gateway_tests {
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+
+    use super::*;
+    use crate::{
+        config::{CoreConfig, NodeConfig},
+        host::packet::host_packet_channel,
+        peers::route::{NextHopPolicy, RouteCostCalculatorInterface},
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+
+    const NETWORK: &str = "latency-first-net";
+
+    struct TestCostCalculator {
+        costs: HashMap<(PeerId, PeerId), i32>,
+    }
+
+    impl RouteCostCalculatorInterface for TestCostCalculator {
+        fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+            self.costs
+                .get(&(src, dst))
+                .or_else(|| self.costs.get(&(dst, src)))
+                .copied()
+                .unwrap_or(1)
+        }
+    }
+
+    async fn start_core() -> Arc<PeerManagerCore> {
+        let runtime = PeerRuntimeConfig {
+            core: CoreConfig {
+                node: NodeConfig {
+                    peer_id: None,
+                    network_name: NETWORK.to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            network_identity: NetworkIdentity {
+                network_name: NETWORK.to_owned(),
+                network_secret: Some("secret".to_owned()),
+                network_secret_digest: None,
+            },
+            stun_info: StunInfo::default(),
+            feature_flags: PeerFeatureFlag::default(),
+            secure_mode: None,
+            host_routing: HostRoutingPolicy::default(),
+        };
+        let (sender, _receiver) = host_packet_channel();
+        let core = Arc::new(
+            PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), sender)
+                .unwrap(),
+        );
+        core.run().await.unwrap();
+        core
+    }
+
+    async fn link(client: &PeerManagerCore, server: &PeerManagerCore) {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let (client_result, server_result) = tokio::join!(
+            client.add_client_tunnel(client_tunnel),
+            server.add_tunnel_as_server(server_tunnel),
+        );
+        client_result.unwrap();
+        server_result.unwrap();
+    }
+
+    async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    fn forwarded(core: &PeerManagerCore, metric: MetricName) -> u64 {
+        let labels = LabelSet::new().with_label_type(LabelType::NetworkName(NETWORK.to_owned()));
+        core.stats_manager()
+            .get_metric(metric, &labels)
+            .map(|metric| metric.value)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn send_msg_internal_uses_latency_first_gateway_for_direct_peer() {
+        let a = start_core().await;
+        let b = start_core().await;
+        let c = start_core().await;
+        link(&a, &b).await;
+        link(&b, &c).await;
+        link(&a, &c).await;
+        let (a_id, b_id, c_id) = (a.my_peer_id(), b.my_peer_id(), c.my_peer_id());
+        wait_until("A to learn the link B-C", || {
+            let a = a.clone();
+            async move {
+                a.get_route()
+                    .get_next_hop_with_policy(c_id, NextHopPolicy::LeastHop)
+                    .await
+                    == Some(c_id)
+                    && a.get_route().get_next_hop(b_id).await == Some(b_id)
+                    && a.get_route()
+                        .list_routes()
+                        .await
+                        .iter()
+                        .any(|route| route.peer_id == c_id)
+            }
+        })
+        .await;
+
+        a.get_route()
+            .set_route_cost_fn(Box::new(TestCostCalculator {
+                costs: HashMap::from([((a_id, c_id), 100), ((a_id, b_id), 1), ((b_id, c_id), 1)]),
+            }))
+            .await;
+        wait_until("A's least-cost hop to C to be B", || {
+            let a = a.clone();
+            async move {
+                a.get_route()
+                    .get_next_hop_with_policy(c_id, NextHopPolicy::LeastCost)
+                    .await
+                    == Some(b_id)
+            }
+        })
+        .await;
+        assert!(
+            a.get_peer_map().has_peer(c_id),
+            "C stays a direct peer of A"
+        );
+
+        let bytes_before = forwarded(&b, MetricName::TrafficBytesForwarded);
+        let packets_before = forwarded(&b, MetricName::TrafficPacketsForwarded);
+        let mut packet = ZCPacket::new_with_payload(b"latency-first");
+        packet.fill_peer_manager_hdr(a_id, c_id, PacketType::Data as u8);
+        packet
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_latency_first(true);
+
+        send_msg_internal(
+            &a.peers,
+            &a.foreign_network_client,
+            &a.relay_peer_map,
+            None,
+            packet,
+            c_id,
+            false,
+        )
+        .await
+        .unwrap();
+
+        wait_until("B to forward the latency-first packet", || {
+            let b = b.clone();
+            async move {
+                forwarded(&b, MetricName::TrafficBytesForwarded) > bytes_before
+                    && forwarded(&b, MetricName::TrafficPacketsForwarded) > packets_before
+            }
+        })
+        .await;
+
+        for core in [a, b, c] {
+            core.clear_resources().await;
+        }
+    }
+}
