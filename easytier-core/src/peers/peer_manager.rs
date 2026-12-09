@@ -230,6 +230,20 @@ fn current_unix_time() -> i64 {
         .unwrap_or_default()
 }
 
+/// Giga: the direct-TCP entitlement decision, as seen by the direct connector
+/// and the TCP hole-punch engine. Implemented by [`PeerManagerCore`].
+#[async_trait::async_trait]
+pub(crate) trait DirectTcpEntitlement: Send + Sync + 'static {
+    async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool;
+}
+
+#[async_trait::async_trait]
+impl DirectTcpEntitlement for PeerManagerCore {
+    async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::check_direct_tcp_entitlement(self, peer_id).await
+    }
+}
+
 /// Whether a credential peer's link needs [`DIRECT_TCP_ENTITLEMENT_GROUP`]
 /// before it is admitted. Links punched by the TCP hole-punch engine always
 /// do, whatever their transport label. Otherwise plain TCP (`tcp`) and every
@@ -5147,7 +5161,7 @@ mod tests {
 /// Giga: direct-TCP entitlement (re-implements the 2.6.3 checks of Giga
 /// commit ae2f368 in `peer_manager.rs`).
 #[cfg(test)]
-mod direct_tcp_entitlement_tests {
+pub(crate) mod direct_tcp_entitlement_tests {
     use std::{sync::Arc, time::Duration};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -5335,12 +5349,12 @@ mod direct_tcp_entitlement_tests {
         core
     }
 
-    async fn start_admin(key: u8) -> Arc<PeerManagerCore> {
+    pub(crate) async fn start_admin(key: u8) -> Arc<PeerManagerCore> {
         start(runtime(Some("secret"), &StaticSecret::from([key; 32]))).await
     }
 
     /// Issues a credential on `admin` and starts a credential node using it.
-    async fn start_credential_node(
+    pub(crate) async fn start_credential_node(
         admin: &PeerManagerCore,
         groups: &[&str],
     ) -> (Arc<PeerManagerCore>, String) {
@@ -5362,7 +5376,7 @@ mod direct_tcp_entitlement_tests {
 
     /// Connects `client` to `server` over a ring tunnel labelled `tunnel_type`
     /// and returns the server-side then client-side admission results.
-    async fn connect(
+    pub(crate) async fn connect(
         client: &PeerManagerCore,
         client_origin: PeerConnectionOrigin,
         server: &PeerManagerCore,
@@ -5553,7 +5567,7 @@ mod direct_tcp_entitlement_tests {
         admin.clear_resources().await;
     }
 
-    async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    pub(crate) async fn wait_until<F, Fut>(label: &str, mut condition: F)
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,

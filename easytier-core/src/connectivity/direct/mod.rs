@@ -28,8 +28,10 @@ use crate::{
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{
-        PeerConnectionOrigin, conn::peer_conn::PeerConnId,
-        foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
+        PeerConnectionOrigin,
+        conn::peer_conn::PeerConnId,
+        foreign_network::ForeignNetworkRpcRegistrar,
+        peer_manager::{DirectTcpEntitlement, PeerManagerCore},
         peer_rpc::PeerRpcManager,
     },
     process_runtime::ProtectedTcpPortRegistry,
@@ -325,7 +327,8 @@ where
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
         let now = Instant::now();
-        data.peer_manager
+        let candidates = data
+            .peer_manager
             .get_route()
             .list_routes()
             .await
@@ -350,7 +353,25 @@ where
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
-            .collect()
+            .collect::<Vec<_>>();
+        // Giga: no direct connection attempts towards peers that are not
+        // entitled to direct TCP.
+        let mut peers = Vec::with_capacity(candidates.len());
+        for peer_id in candidates {
+            if data
+                .peer_manager
+                .check_direct_tcp_entitlement(peer_id)
+                .await
+            {
+                peers.push(peer_id);
+            } else {
+                tracing::debug!(
+                    peer_id,
+                    "direct connect skips peer without direct TCP entitlement"
+                );
+            }
+        }
+        peers
     }
 
     async fn launch_task(&self, peer_id: PeerId) -> tokio::task::JoinHandle<anyhow::Result<()>> {
@@ -376,6 +397,7 @@ where
             if self.peer_blacklist.contains(&dst_peer_id) {
                 anyhow::bail!("peer {dst_peer_id} is blacklisted");
             }
+            self.ensure_peer_entitled(dst_peer_id).await?;
             if attempt > 0 {
                 crate::foundation::time::sleep(Duration::from_millis(backoffs_ms[backoff_index]))
                     .await;
@@ -416,11 +438,26 @@ where
         }
     }
 
+    /// Giga: the direct connector never dials a peer that is not entitled to
+    /// direct TCP (Giga 2.6.3: `connector/direct.rs`).
+    async fn ensure_peer_entitled(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
+        if self
+            .peer_manager
+            .check_direct_tcp_entitlement(dst_peer_id)
+            .await
+        {
+            Ok(())
+        } else {
+            anyhow::bail!("peer {dst_peer_id} is not entitled for direct TCP")
+        }
+    }
+
     async fn try_direct_connect_with_ip_list(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
+        self.ensure_peer_entitled(dst_peer_id).await?;
         let mut available_listeners = ip_list
             .listeners
             .clone()
@@ -881,6 +918,53 @@ where
     }
 }
 
+/// Giga: who may call the direct-connector RPCs of a handler.
+#[derive(Clone)]
+enum DirectRpcCallerGate {
+    /// Foreign-network entries (this node only relays for that network and
+    /// holds none of its credentials; Giga 2.6.3 `new_without_entitlement`)
+    /// and host-only tests.
+    NotApplicable,
+    /// The caller must be entitled to direct TCP. A missing caller peer id or
+    /// a checker that is gone denies the call.
+    Enforce(Weak<dyn DirectTcpEntitlement>),
+}
+
+impl DirectRpcCallerGate {
+    fn enforce_for(peer_manager: Option<&Weak<PeerManagerCore>>) -> Self {
+        let checker: Weak<dyn DirectTcpEntitlement> = match peer_manager {
+            Some(peer_manager) => peer_manager.clone(),
+            // Never upgrades, so every call is denied.
+            None => Weak::<PeerManagerCore>::new(),
+        };
+        Self::Enforce(checker)
+    }
+
+    async fn check(&self, controller: &BaseController, rpc: &str) -> rpc_types::error::Result<()> {
+        let Self::Enforce(checker) = self else {
+            return Ok(());
+        };
+        let Some(caller) = controller.source_peer_id() else {
+            tracing::warn!(rpc, "direct connector RPC refused: caller peer id unknown");
+            return Err(anyhow::anyhow!("direct TCP entitlement denied: caller unknown").into());
+        };
+        let Some(checker) = checker.upgrade() else {
+            return Err(
+                anyhow::anyhow!("direct TCP entitlement denied: peer manager stopped").into(),
+            );
+        };
+        if !checker.check_direct_tcp_entitlement(caller).await {
+            tracing::warn!(
+                rpc,
+                caller,
+                "direct connector RPC refused: caller lacks direct TCP entitlement"
+            );
+            return Err(anyhow::anyhow!("direct TCP entitlement denied").into());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct DirectConnectorRpcHandler<H>
 where
     H: DirectConnectorHost,
@@ -891,6 +975,7 @@ where
     socket_context: SocketContext,
     foreign_network: bool,
     stun: Option<Arc<dyn StunInfoProvider>>,
+    caller_gate: DirectRpcCallerGate,
 }
 
 impl<H> Clone for DirectConnectorRpcHandler<H>
@@ -905,6 +990,7 @@ where
             socket_context: self.socket_context.clone(),
             foreign_network: self.foreign_network,
             stun: self.stun.clone(),
+            caller_gate: self.caller_gate.clone(),
         }
     }
 }
@@ -926,6 +1012,7 @@ where
             socket_context,
             foreign_network: true,
             stun,
+            caller_gate: DirectRpcCallerGate::NotApplicable,
         }
     }
 
@@ -936,6 +1023,7 @@ where
         socket_context: SocketContext,
         stun: Option<Arc<dyn StunInfoProvider>>,
     ) -> Self {
+        let caller_gate = DirectRpcCallerGate::enforce_for(peer_manager.as_ref());
         Self {
             host,
             peer_manager,
@@ -943,6 +1031,7 @@ where
             socket_context,
             foreign_network: false,
             stun,
+            caller_gate,
         }
     }
 }
@@ -1050,9 +1139,11 @@ where
 
     async fn get_ip_list(
         &self,
-        _: BaseController,
+        controller: BaseController,
         _: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
+        // Giga: first, before anything about this node is disclosed.
+        self.caller_gate.check(&controller, "get_ip_list").await?;
         let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
         let mut response = collect_address_observations(
             self.host.as_ref(),
@@ -1077,9 +1168,13 @@ where
 
     async fn send_udp_hole_punch_packet(
         &self,
-        _: BaseController,
+        controller: BaseController,
         request: SendUdpHolePunchPacketRequest,
     ) -> rpc_types::error::Result<Void> {
+        // Giga: first, before any socket is opened or packet sent.
+        self.caller_gate
+            .check(&controller, "send_udp_hole_punch_packet")
+            .await?;
         let (listener_port, connector_addrs, preferred_src_ipv6) =
             connector_addrs_from_request(request)?;
         let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
@@ -1230,6 +1325,7 @@ mod tests {
                 socket_context,
                 foreign_network: false,
                 stun,
+                caller_gate: DirectRpcCallerGate::NotApplicable,
             }
         }
     }
@@ -1269,5 +1365,271 @@ mod tests {
         let set = ExpiringSet::default();
         set.insert(7u32, Duration::ZERO);
         assert!(!set.contains(&7));
+    }
+}
+
+/// Giga: the direct connector's direct-TCP entitlement gates (re-implements
+/// Giga commit ae2f368: 2.6.3 `connector/direct.rs` and the direct-connector
+/// RPC service in `peers/peer_rpc_service.rs`).
+#[cfg(test)]
+mod entitlement_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::{
+        connectivity::{NoLocalListeners, transport::ConnectedTransport},
+        host::testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
+        peers::{
+            PeerConnectionOrigin,
+            peer_manager::{
+                DIRECT_TCP_ENTITLEMENT_GROUP,
+                direct_tcp_entitlement_tests::{
+                    connect, start_admin, start_credential_node, wait_until,
+                },
+            },
+        },
+        proto::common::StunInfo,
+        tunnel::Tunnel,
+    };
+
+    const DENIED: &str = "direct TCP entitlement denied";
+
+    struct FixedEntitlement(Vec<PeerId>);
+
+    #[async_trait]
+    impl DirectTcpEntitlement for FixedEntitlement {
+        async fn check_direct_tcp_entitlement(&self, peer_id: PeerId) -> bool {
+            self.0.contains(&peer_id)
+        }
+    }
+
+    fn gated_handler(
+        host: Arc<TestHost>,
+        checker: &Arc<FixedEntitlement>,
+    ) -> DirectConnectorRpcHandler<TestHost> {
+        let checker: Weak<FixedEntitlement> = Arc::downgrade(checker);
+        let mut handler =
+            DirectConnectorRpcHandler::new_with_stun(host, SocketContext::default(), None);
+        handler.caller_gate = DirectRpcCallerGate::Enforce(checker);
+        handler
+    }
+
+    fn controller_from(peer_id: Option<PeerId>) -> BaseController {
+        let mut controller = BaseController::default();
+        if let Some(peer_id) = peer_id {
+            controller.set_peer_ids(peer_id, 1);
+        }
+        controller
+    }
+
+    fn punch_request() -> SendUdpHolePunchPacketRequest {
+        SendUdpHolePunchPacketRequest {
+            listener_port: 11010,
+            connector_addrs: vec![SocketAddr::from(([127, 0, 0, 1], 40000)).into()],
+            ..Default::default()
+        }
+    }
+
+    async fn assert_refused(
+        handler: &DirectConnectorRpcHandler<TestHost>,
+        host: &TestHost,
+        caller: Option<PeerId>,
+    ) {
+        let error = handler
+            .get_ip_list(controller_from(caller), GetIpListRequest {})
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(DENIED), "{error}");
+        let error = handler
+            .send_udp_hole_punch_packet(controller_from(caller), punch_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(DENIED), "{error}");
+        assert_eq!(
+            host.udp_binds.load(Ordering::Relaxed),
+            0,
+            "a refused caller must not make this node send anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_rpc_refuses_caller_without_peer_id() {
+        let host = Arc::new(TestHost::default());
+        let checker = Arc::new(FixedEntitlement(vec![7]));
+        assert_refused(&gated_handler(host.clone(), &checker), &host, None).await;
+    }
+
+    #[tokio::test]
+    async fn direct_rpc_refuses_unentitled_caller() {
+        let host = Arc::new(TestHost::default());
+        let checker = Arc::new(FixedEntitlement(vec![7]));
+        assert_refused(&gated_handler(host.clone(), &checker), &host, Some(8)).await;
+    }
+
+    #[tokio::test]
+    async fn direct_rpc_serves_entitled_caller() {
+        let host = Arc::new(TestHost::default());
+        let checker = Arc::new(FixedEntitlement(vec![7]));
+        let handler = gated_handler(host.clone(), &checker);
+        handler
+            .get_ip_list(controller_from(Some(7)), GetIpListRequest {})
+            .await
+            .unwrap();
+        handler
+            .send_udp_hole_punch_packet(controller_from(Some(7)), punch_request())
+            .await
+            .unwrap();
+        assert!(host.udp_binds.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn local_direct_rpc_fails_closed_without_peer_manager() {
+        let host = Arc::new(TestHost::default());
+        let handler = DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
+            host.clone(),
+            None,
+            Arc::new(NoLocalListeners),
+            SocketContext::default(),
+            None,
+        );
+        assert_refused(&handler, &host, Some(7)).await;
+    }
+
+    /// Foreign-network entries stay ungated, as in 2.6.3
+    /// (`new_without_entitlement`): this node holds none of that network's
+    /// credentials.
+    #[tokio::test]
+    async fn foreign_network_direct_rpc_is_not_gated() {
+        let handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
+            Arc::new(TestHost::default()),
+            Arc::new(NoLocalListeners),
+            SocketContext::default(),
+            None,
+        );
+        handler
+            .get_ip_list(controller_from(None), GetIpListRequest {})
+            .await
+            .unwrap();
+    }
+
+    struct NoStun;
+
+    #[async_trait]
+    impl StunInfoProvider for NoStun {
+        fn get_stun_info(&self) -> StunInfo {
+            StunInfo::default()
+        }
+
+        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("no STUN in tests")
+        }
+
+        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("no STUN in tests")
+        }
+
+        fn update_stun_info(&self) {}
+    }
+
+    #[async_trait]
+    impl StunSocketMapper<TestUdpSocket> for NoStun {
+        async fn get_udp_port_mapping_with_socket(
+            &self,
+            _socket: Arc<TestUdpSocket>,
+        ) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("no STUN in tests")
+        }
+    }
+
+    struct NoProtocol;
+
+    #[async_trait]
+    impl ClientProtocolUpgrader<TestTcpSocket> for NoProtocol {
+        fn supports_scheme(&self, _scheme: &str) -> bool {
+            true
+        }
+
+        async fn upgrade_client(
+            &self,
+            _connected: ConnectedTransport<TestTcpSocket>,
+            _requested_url: Url,
+        ) -> anyhow::Result<Box<dyn Tunnel>> {
+            anyhow::bail!("tests do not dial")
+        }
+    }
+
+    fn connector_data(peer_manager: Arc<PeerManagerCore>) -> Arc<DirectConnectorData<TestHost>> {
+        Arc::new(DirectConnectorData {
+            peer_manager,
+            host: Arc::new(TestHost::default()),
+            protected_tcp_ports: Arc::new(ProtectedTcpPortRegistry::default()),
+            stun: Arc::new(NoStun),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: Arc::new(NoProtocol),
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+        })
+    }
+
+    /// A and B are admins; credential peers C (unentitled) and D (entitled)
+    /// hang off B. A's direct connector must leave C alone.
+    #[tokio::test]
+    async fn direct_connector_skips_and_refuses_unentitled_credential_peers() {
+        let a = start_admin(21).await;
+        let b = start_admin(22).await;
+        let (unentitled, _) = start_credential_node(&b, &["ordinary"]).await;
+        let (entitled, _) =
+            start_credential_node(&b, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        for client in [&a, &unentitled, &entitled] {
+            let (server, _) = connect(
+                client,
+                PeerConnectionOrigin::Manual,
+                &b,
+                PeerConnectionOrigin::Listener,
+                "udp",
+            )
+            .await;
+            server.unwrap();
+        }
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
+        wait_until("A to learn both credential peers' groups", || {
+            let a = a.clone();
+            async move {
+                a.check_direct_tcp_entitlement(d_id).await
+                    && a.get_route()
+                        .get_peer_groups(c_id)
+                        .iter()
+                        .any(|group| group == "ordinary")
+            }
+        })
+        .await;
+        assert!(!a.check_direct_tcp_entitlement(c_id).await);
+
+        let data = connector_data(a.clone());
+        assert_eq!(
+            DirectConnectorLauncher(data.clone())
+                .collect_peers_need_task()
+                .await,
+            vec![d_id]
+        );
+        let error = data
+            .try_direct_connect_with_ip_list(c_id, GetIpListResponse::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not entitled for direct TCP"),
+            "{error:#}"
+        );
+        let error = data.clone().try_direct_connect(c_id).await.unwrap_err();
+        assert!(
+            error.to_string().contains("not entitled for direct TCP"),
+            "{error:#}"
+        );
+
+        for core in [a, b, unentitled, entitled] {
+            core.clear_resources().await;
+        }
     }
 }
