@@ -927,6 +927,16 @@ enum DirectRpcCallerGate {
     NotApplicable,
     /// The caller must be entitled to direct TCP. A missing caller peer id or
     /// a checker that is gone denies the call.
+    ///
+    /// Trust: the caller id is `RpcPacket.from_peer`, written by the sender
+    /// and not cross-checked in `rpc/server.rs` against the packet header or a
+    /// session; in secure mode only packets whose header names the directly
+    /// connected peer are bound to its Noise session, and relayed plaintext is
+    /// accepted. Nothing binds it, so this is a filter, not authentication: a
+    /// peer that forges an entitled id gets this node to answer or send punch
+    /// packets, but any link that follows is still refused by
+    /// `ensure_direct_tcp_admission`, which checks the key proven in the
+    /// handshake.
     Enforce(Weak<dyn DirectTcpEntitlement>),
 }
 

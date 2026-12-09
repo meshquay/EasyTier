@@ -512,6 +512,13 @@ where
     /// Giga: the caller of `exchange_mapped_addr` must be known and entitled
     /// to direct TCP. A missing caller id (trap T-a) or a peer source that is
     /// gone denies the punch.
+    ///
+    /// Trust: the caller id is `RpcPacket.from_peer`, written by the sender
+    /// and not cross-checked in `rpc/server.rs`; nothing binds it to the
+    /// sending peer (see `DirectRpcCallerGate` in `connectivity/direct`). A
+    /// forged entitled id gets this node to bind a port and dial back, but the
+    /// punched link is still refused by `ensure_direct_tcp_admission`, which
+    /// checks the key proven in the Noise handshake.
     async fn ensure_caller_entitled(
         &self,
         controller: &BaseController,
