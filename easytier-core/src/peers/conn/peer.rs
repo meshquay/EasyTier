@@ -16,6 +16,7 @@ use tokio::{select, sync::mpsc};
 use tracing::Instrument;
 
 use super::{
+    interop::is_legacy_263_peer,
     peer_conn::{PeerConn, PeerConnId},
     peer_flow::FlowBindings,
 };
@@ -363,6 +364,15 @@ impl Peer {
             return true;
         }
         self.conns.iter().any(|entry| !entry.value().is_closed())
+    }
+
+    /// True unless an open connection to this peer advertised the 2.7 wire.
+    /// All connections of one peer come from the same binary.
+    pub(crate) fn is_legacy_263(&self) -> bool {
+        !self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && !is_legacy_263_peer(conn.remote_features())
+        })
     }
 
     pub fn has_directly_connected_conn(&self) -> bool {

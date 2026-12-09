@@ -473,6 +473,15 @@ impl PeerConn {
         )
     }
 
+    /// The features the remote advertised in its handshake; 2.6.3 peers
+    /// advertise none.
+    pub(crate) fn remote_features(&self) -> &[String] {
+        self.info
+            .as_ref()
+            .map(|info| info.features.as_slice())
+            .unwrap_or_default()
+    }
+
     fn max_ping_interval(&self) -> Duration {
         match self.origin {
             // TCP hole-punched connections need frequent traffic to stay alive.
