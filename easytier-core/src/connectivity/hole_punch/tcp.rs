@@ -282,11 +282,15 @@ const SWEEP_DIAL_TIMEOUT: Duration = Duration::from_secs(1);
 const SPRAY_ROUND_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum spacing of the NAT re-detections that failed rounds request.
 const STUN_REDETECT_INTERVAL: Duration = Duration::from_secs(30);
-/// Wait after a peer's first failed round in a row; each further failure doubles it up to
-/// PUNCH_BACKOFF_MAX. A peer that keeps failing still gets a round every PUNCH_BACKOFF_MAX, and a
-/// success or a direct connection starts it over.
+/// Wait after this node's first failed round in a row with a peer; each further failure doubles
+/// it up to PUNCH_BACKOFF_MAX. A peer that keeps failing still gets a round every
+/// PUNCH_BACKOFF_MAX, and a success or a direct connection starts it over.
 const PUNCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const PUNCH_BACKOFF_MAX: Duration = Duration::from_secs(120);
+/// Giga: responder rounds (TCP and FakeTCP) this node runs at once, for all callers together.
+/// The responder keeps no per-caller state (a caller id is written by the sender), so this cap
+/// is what bounds the ports, mappings and dials that callers can make it spend.
+const MAX_RESPONDER_ROUNDS: usize = 16;
 
 fn spray_targets(ip: IpAddr, count: usize) -> Vec<SocketAddr> {
     let span = usize::from(u16::MAX - SPRAY_FIRST_PORT) + 1;
@@ -769,9 +773,13 @@ impl TcpHolePunchBlacklist {
     }
 }
 
-/// Failed rounds in a row per peer, counted in both roles, and when the next round with the peer
-/// may start. The responder declines rounds that come early, so an initiator that does not back
-/// off (older releases retry every 8 s) runs no more rounds than this node's own schedule allows.
+/// This node's own failed initiator rounds in a row per peer, and when its next round with the
+/// peer may start.
+///
+/// Giga: only rounds this node started count. A responder round names its peer by the RPC
+/// caller id, which the sender writes, so the responder records nothing here and never declines
+/// a caller for backoff: otherwise anyone could name a real peer and hold off this node's rounds
+/// with it. The responder bounds its work with MAX_RESPONDER_ROUNDS instead.
 #[derive(Default)]
 struct PunchBackoff {
     entries: DashMap<PeerId, (u32, crate::foundation::time::Instant)>,
@@ -822,11 +830,12 @@ fn handle_rpc_result<T>(
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
-            // Giga: a responder that refuses for lack of entitlement will keep
-            // refusing; do not retry it every few seconds.
-            if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _))
-                || error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED)
-            {
+            // Giga: an entitlement refusal (DIRECT_TCP_ENTITLEMENT_DENIED) does
+            // not blacklist the peer. It fails this node's round like any other
+            // error, so the peer's backoff spaces the retries (up to
+            // PUNCH_BACKOFF_MAX), and a refusal relayed or made up by a third
+            // node cannot shut the peer out for BLACKLIST_TIMEOUT.
+            if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _)) {
                 blacklist.insert(dst_peer_id);
             }
             Err(error)
@@ -887,7 +896,6 @@ where
     /// runs as an ordinary FakeTCP round from the one mapped port.
     faketcp_sweep: AtomicBool,
     active_rounds: Arc<DashMap<RoundToken, ActiveRound>>,
-    backoff: Arc<PunchBackoff>,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -914,7 +922,6 @@ where
             faketcp_enabled,
             faketcp_sweep: AtomicBool::new(false),
             active_rounds: Arc::new(DashMap::new()),
-            backoff: Arc::default(),
         })
     }
 
@@ -942,7 +949,9 @@ where
 
     /// Giga: the caller of `exchange_mapped_addr` must be known and entitled
     /// to direct TCP. A missing caller id (trap T-a) or a peer source that is
-    /// gone denies the punch.
+    /// gone denies the punch. With the peer manager as the peer source, an id
+    /// that has no route entry and no direct link is denied too
+    /// (`check_hole_punch_entitlement`).
     ///
     /// Trust: the caller id is `RpcPacket.from_peer`, written by the sender
     /// and not cross-checked in `rpc/server.rs`; nothing binds it to the
@@ -965,11 +974,19 @@ where
         if !entitled {
             tracing::warn!(
                 caller,
-                "tcp hole punch rpc refused: caller lacks direct TCP entitlement"
+                "tcp hole punch rpc refused: caller unknown or lacks direct TCP entitlement"
             );
             return Err(anyhow::anyhow!(DIRECT_TCP_ENTITLEMENT_DENIED).into());
         }
         Ok(caller)
+    }
+
+    /// Giga: responder rounds still running. Finished ones are reaped first,
+    /// so the count does not wait for the background reaper.
+    fn responder_rounds_in_flight(&self) -> usize {
+        let mut tasks = self.tasks.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.len()
     }
 
     async fn stop(&self) {
@@ -1016,18 +1033,15 @@ where
                 "UDP-only peer".to_owned(),
             ));
         }
-        if let Some(peer_id) = from_peer_id {
-            // One round of slack: the initiator's round may end up to a round after this node's,
-            // and an initiator on the same schedule must not be declined.
-            let wait = self.backoff.remaining(peer_id, FAKETCP_ROUND_TIMEOUT);
-            if !wait.is_zero() {
-                tracing::debug!(
-                    peer_id,
-                    ?wait,
-                    "tcp hole punch rpc declined (peer in failure backoff)"
-                );
-                return Err(anyhow::anyhow!("tcp hole punch backing off for {wait:?}").into());
-            }
+        // Giga: no per-caller backoff here (see PunchBackoff); a global cap on
+        // the rounds in flight instead. The busy answer is not
+        // `InvalidServiceKey`, so the initiator does not blacklist this node.
+        if self.responder_rounds_in_flight() >= MAX_RESPONDER_ROUNDS {
+            tracing::info!(
+                ?from_peer_id,
+                "tcp hole punch rpc declined (responder rounds at the cap)"
+            );
+            return Err(anyhow::anyhow!("tcp hole punch responder busy").into());
         }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
@@ -1127,19 +1141,18 @@ where
         } else {
             (None, None)
         };
-        let backoff = self.backoff.clone();
         tasks.spawn(async move {
             let _completion = completion;
             let _mapping_hold = mapping_hold;
-            let failed = tokio::select! {
+            // Giga: the outcome is only logged. It is not recorded against the
+            // caller id (see PunchBackoff).
+            tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     tracing::debug!(?remote_mapped_addr, "FakeTCP hole-punch round cancelled");
-                    None
                 }
                 _ = crate::foundation::time::sleep(FAKETCP_ROUND_TIMEOUT), if mode == PunchMode::FakeTcp => {
                     tracing::warn!(?remote_mapped_addr, "FakeTCP hole-punch round deadline expired");
-                    Some(true)
                 }
                 result = async {
                     if sweep {
@@ -1157,16 +1170,7 @@ where
                         tracing::warn!(?mode, ?remote_mapped_addr, ?error,
                             "TCP hole-punch responder round failed; initiator must re-coordinate");
                     }
-                    Some(result.is_err())
                 }
-            };
-            match (from_peer_id, failed) {
-                (Some(peer_id), Some(true)) => {
-                    let floor = if sweep { SPRAY_ROUND_INTERVAL } else { Duration::ZERO };
-                    backoff.failed(peer_id, floor, "responder");
-                }
-                (Some(peer_id), Some(false)) => backoff.reset(peer_id),
-                _ => {}
             }
         });
 
@@ -1228,7 +1232,6 @@ where
             }
             let wait = self.backoff.remaining(dst_peer_id, Duration::ZERO);
             if !wait.is_zero() {
-                // Responder rounds that fail meanwhile push the next round out further.
                 crate::foundation::time::sleep(wait).await;
                 continue;
             }
@@ -1781,7 +1784,7 @@ where
             transport_sink,
             blacklist: TcpHolePunchBlacklist::new(),
             last_stun_redetect: Default::default(),
-            backoff: server.backoff.clone(),
+            backoff: Arc::default(),
         });
         Self {
             server,
@@ -3485,7 +3488,6 @@ mod tests {
         assert!(seen.is_empty(), "{seen:?}");
         assert!(server.active_rounds.is_empty());
         assert!(server.tasks.lock().unwrap().is_empty());
-        assert_eq!(server.backoff.remaining(8, Duration::ZERO), Duration::ZERO);
 
         // The same server runs an entitled caller's FakeTCP round, so the
         // recording above would have shown the work.
@@ -3603,19 +3605,28 @@ mod tests {
         assert_eq!(exchanges(&events), 1);
     }
 
+    /// FakeTCP port review: an entitlement refusal no longer blacklists the
+    /// peer that answered with it (or that a third node claims answered).
+    /// Only `InvalidServiceKey` blacklists, as upstream.
     #[test]
-    fn entitlement_refusal_blacklists_the_responder() {
+    fn entitlement_refusal_does_not_blacklist_the_responder() {
         let blacklist = TcpHolePunchBlacklist::new();
         let refused: Result<(), _> = Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
             "remote: {DIRECT_TCP_ENTITLEMENT_DENIED}"
         )));
         assert!(handle_rpc_result(refused, 9, &blacklist).is_err());
-        assert!(blacklist.contains(9));
+        assert!(!blacklist.contains(9));
         let other: Result<(), _> = Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
             "tcp nat type unknown not supported"
         )));
         assert!(handle_rpc_result(other, 10, &blacklist).is_err());
         assert!(!blacklist.contains(10));
+        let no_service: Result<(), _> = Err(rpc_types::error::Error::InvalidServiceKey(
+            "TcpHolePunchRpc".to_owned(),
+            "UDP-only peer".to_owned(),
+        ));
+        assert!(handle_rpc_result(no_service, 11, &blacklist).is_err());
+        assert!(blacklist.contains(11));
     }
 
     #[test]
@@ -4064,59 +4075,217 @@ mod tests {
         assert_eq!(rounds, 1);
     }
 
+    /// FakeTCP port review (a): with the peer manager as the peer source, as
+    /// in production, the TCP/FakeTCP punch RPC refuses a caller id that no
+    /// route entry and no link knows, before any port, mapping or dial. To
+    /// ft1b's `check_direct_tcp_entitlement` such an id is "not a credential
+    /// peer" and passes; the hole-punch check refuses it, and this node's own
+    /// id too. A known admin peer is served on the same server.
+    #[tokio::test]
+    async fn tcp_punch_rpc_denies_an_unknown_caller_id() {
+        use crate::peers::{
+            PeerConnectionOrigin,
+            peer_manager::direct_tcp_entitlement_tests::{connect, start_admin, wait_until},
+        };
+
+        let a = start_admin(61).await;
+        let b = start_admin(62).await;
+        let (linked, _) = connect(
+            &a,
+            PeerConnectionOrigin::Manual,
+            &b,
+            PeerConnectionOrigin::Listener,
+            "udp",
+        )
+        .await;
+        linked.unwrap();
+        let b_id = b.my_peer_id();
+        wait_until("A to know B", || {
+            let a = a.clone();
+            async move { a.check_hole_punch_entitlement(b_id).await }
+        })
+        .await;
+        let unknown: PeerId = 0x5eed_beef;
+        assert!(a.check_direct_tcp_entitlement(unknown).await);
+        assert!(!a.check_hole_punch_entitlement(unknown).await);
+
+        let events = Events::default();
+        let peer_source: Weak<crate::peers::peer_manager::PeerManagerCore> = Arc::downgrade(&a);
+        let server = TcpHolePunchServer::new(
+            Arc::new(TestHost::new(true, events.clone())),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+            peer_source,
+        );
+        server.stopping.store(false, Ordering::Release);
+        let plain_tcp = TcpHolePunchRequest {
+            faketcp_version: None,
+            ..faketcp_request()
+        };
+        for caller in [unknown, a.my_peer_id()] {
+            for request in [faketcp_request(), plain_tcp.clone()] {
+                let error = server
+                    .exchange_mapped_addr(from_peer(caller), request)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED),
+                    "{error}"
+                );
+            }
+        }
+        let seen = recorded(&events);
+        assert!(seen.is_empty(), "{seen:?}");
+        assert!(server.active_rounds.is_empty());
+        assert!(server.tasks.lock().unwrap().is_empty());
+
+        server
+            .exchange_mapped_addr(from_peer(b_id), faketcp_request())
+            .await
+            .unwrap();
+        let seen = recorded(&events);
+        assert!(
+            seen.iter().any(|event| matches!(event, Event::Mapping(_))),
+            "{seen:?}"
+        );
+        server.stop().await;
+        for core in [a, b] {
+            core.clear_resources().await;
+        }
+    }
+
+    /// FakeTCP port review (c): backoff and blacklist hold only this node's
+    /// own rounds toward a peer. Requests that name real peer 2 as their
+    /// caller (the sender writes that id, so anyone can name 2) record
+    /// nothing, whether this node serves them and the rounds fail or refuses
+    /// them: the responder keeps no per-caller state, and 2's next request is
+    /// served at once. A refusal that comes back from 2 for this node's own
+    /// round does not blacklist 2 either; it is one failed round of this
+    /// node's (2 s), not BLACKLIST_TIMEOUT and not PUNCH_BACKOFF_MAX.
     #[tokio::test(start_paused = true)]
-    async fn responder_declines_early_rounds_without_blacklisting_and_records_outcomes() {
+    async fn requests_and_denials_naming_a_peer_never_back_it_off_or_blacklist_it() {
         let events = Events::default();
         let mut host = TestHost::new(true, events.clone());
         host.refuse_connect = true;
         let server = test_server(host);
-        for _ in 0..5 {
-            server.backoff.failed(2, Duration::ZERO, "responder");
+        // Eight rounds named by peer 2 that fail (the old responder backoff
+        // would now hold 2 off for PUNCH_BACKOFF_MAX).
+        for _ in 0..8 {
+            server
+                .exchange_mapped_addr(from_peer(2), faketcp_request())
+                .await
+                .unwrap();
+            drain_rounds(&server).await;
         }
-
-        // Next round in 32 s: declined with an error the initiator retries on, before any port,
-        // mapping or dial is used.
-        let declined = server
+        // Requests this node refuses: 10 is not entitled here, the other id
+        // belongs to no peer.
+        for caller in [10, 0x5eed_beef] {
+            let error = server
+                .exchange_mapped_addr(from_peer(caller), faketcp_request())
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED),
+                "{error}"
+            );
+        }
+        let before = dials(&events);
+        server
             .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        drain_rounds(&server).await;
+        assert!(dials(&events) > before);
+
+        // This node's own round toward 2, which 2 refuses.
+        let refusing = Arc::new(EntitlementPeerSource::default());
+        let refusing_source: Weak<EntitlementPeerSource> = Arc::downgrade(&refusing);
+        let remote_events = Events::default();
+        let responder = TcpHolePunchServer::new(
+            Arc::new(TestHost::new(true, remote_events.clone())),
+            Arc::new(TestStun(remote_events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: remote_events,
+                fail_fake_upgrade: false,
+            }),
+            true,
+            refusing_source,
+        );
+        responder.stopping.store(false, Ordering::Release);
+        let local_events = Events::default();
+        let mut data = test_connector(
+            TestHost::new(true, local_events.clone()),
+            true,
+            Some(1),
+            false,
+        );
+        data.peer_source = Arc::new(TestPeers {
+            enabled: true,
+            punch: SPRAY_ON,
+            events: local_events,
+            supported_version: Some(1),
+            responder: Some(responder),
+            peer_nat_type: NatType::PortRestricted,
+        });
+        let error = data.do_punch_as_initiator(2).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains(DIRECT_TCP_ENTITLEMENT_DENIED),
+            "{error:#}"
+        );
+        assert!(!data.blacklist.contains(2));
+        assert_eq!(
+            data.backoff.remaining(2, Duration::ZERO),
+            PunchBackoff::delay(1)
+        );
+    }
+
+    /// FakeTCP port review: with no per-caller backoff, the responder caps
+    /// its rounds in flight for all callers together. Past the cap a request
+    /// is declined before any port, mapping or dial, with an answer that
+    /// does not blacklist this node; a finished round frees its slot.
+    #[tokio::test(start_paused = true)]
+    async fn responder_caps_rounds_in_flight_for_all_callers() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.refuse_connect = true;
+        let server = test_server(host);
+        for round in 0..MAX_RESPONDER_ROUNDS {
+            let caller = [2, 3, 4][round % 3];
+            server
+                .exchange_mapped_addr(from_peer(caller), faketcp_request())
+                .await
+                .unwrap();
+        }
+        let mappings = |events: &Events| {
+            recorded(events)
+                .iter()
+                .filter(|event| matches!(event, Event::Mapping(_)))
+                .count()
+        };
+        assert_eq!(mappings(&events), MAX_RESPONDER_ROUNDS);
+        let busy = server
+            .exchange_mapped_addr(from_peer(5), faketcp_request())
             .await
             .unwrap_err();
         assert!(!matches!(
-            declined,
+            busy,
             rpc_types::error::Error::InvalidServiceKey(..)
         ));
-        assert!(events.lock().unwrap().is_empty());
-        // Other peers are unaffected.
-        server
-            .exchange_mapped_addr(from_peer(3), faketcp_request())
-            .await
-            .unwrap();
-        drain_rounds(&server).await;
+        assert!(busy.to_string().contains("busy"), "{busy}");
+        assert_eq!(mappings(&events), MAX_RESPONDER_ROUNDS);
 
-        // With one round of slack left of the wait, the round runs; refused dials fail it.
-        let wait = server.backoff.remaining(2, FAKETCP_ROUND_TIMEOUT);
-        assert!(!wait.is_zero());
-        tokio::time::advance(wait).await;
+        drain_rounds(&server).await;
         server
-            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .exchange_mapped_addr(from_peer(5), faketcp_request())
             .await
             .unwrap();
         drain_rounds(&server).await;
-        assert_eq!(
-            server.backoff.remaining(2, Duration::ZERO),
-            PunchBackoff::delay(6)
-        );
-
-        // A round that connects starts the peer over.
-        let server = test_server(TestHost::new(true, Events::default()));
-        for _ in 0..3 {
-            server.backoff.failed(2, Duration::ZERO, "responder");
-        }
-        server
-            .exchange_mapped_addr(from_peer(2), faketcp_request())
-            .await
-            .unwrap();
-        drain_rounds(&server).await;
-        assert_eq!(server.backoff.remaining(2, Duration::ZERO), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4133,10 +4302,6 @@ mod tests {
         drain_rounds(&server).await;
         assert_eq!(dials(&events), 1);
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            server.backoff.remaining(2, Duration::ZERO),
-            PunchBackoff::delay(1)
-        );
     }
 
     #[test]
