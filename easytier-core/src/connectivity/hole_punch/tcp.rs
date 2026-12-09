@@ -3,7 +3,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -81,6 +81,11 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate>;
+
+    /// Giga: whether `peer_id` may take part in a TCP hole punch with this
+    /// node (the direct-TCP entitlement; see `PeerManagerCore::
+    /// check_direct_tcp_entitlement`).
+    async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool;
 
     fn rpc_stub(
         &self,
@@ -416,6 +421,10 @@ impl TcpHolePunchBlacklist {
     }
 }
 
+/// Giga: the error text a responder returns when it refuses a TCP hole punch
+/// for lack of the direct-TCP entitlement.
+const DIRECT_TCP_ENTITLEMENT_DENIED: &str = "direct TCP entitlement denied";
+
 fn handle_rpc_result<T>(
     result: Result<T, rpc_types::error::Error>,
     dst_peer_id: PeerId,
@@ -424,7 +433,11 @@ fn handle_rpc_result<T>(
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
-            if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _)) {
+            // Giga: a responder that refuses for lack of entitlement will keep
+            // refusing; do not retry it every few seconds.
+            if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _))
+                || error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED)
+            {
                 blacklist.insert(dst_peer_id);
             }
             Err(error)
@@ -447,6 +460,9 @@ where
     stun: Arc<dyn StunInfoProvider>,
     socket_context: SocketContext,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    /// Giga: decides the caller's direct-TCP entitlement. Weak because the
+    /// peer source owns the RPC registry that holds this server.
+    peer_source: Weak<dyn TcpHolePunchPeerSource>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -461,12 +477,14 @@ where
         stun: Arc<dyn StunInfoProvider>,
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+        peer_source: Weak<dyn TcpHolePunchPeerSource>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
             stun,
             socket_context,
             transport_sink,
+            peer_source,
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -489,6 +507,31 @@ where
 
     fn begin_stop(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    /// Giga: the caller of `exchange_mapped_addr` must be known and entitled
+    /// to direct TCP. A missing caller id (trap T-a) or a peer source that is
+    /// gone denies the punch.
+    async fn ensure_caller_entitled(
+        &self,
+        controller: &BaseController,
+    ) -> rpc_types::error::Result<()> {
+        let Some(caller) = controller.source_peer_id() else {
+            tracing::warn!("tcp hole punch rpc refused: caller peer id unknown");
+            return Err(anyhow::anyhow!("{DIRECT_TCP_ENTITLEMENT_DENIED}: caller unknown").into());
+        };
+        let entitled = match self.peer_source.upgrade() {
+            Some(peer_source) => peer_source.direct_tcp_entitled(caller).await,
+            None => false,
+        };
+        if !entitled {
+            tracing::warn!(
+                caller,
+                "tcp hole punch rpc refused: caller lacks direct TCP entitlement"
+            );
+            return Err(anyhow::anyhow!(DIRECT_TCP_ENTITLEMENT_DENIED).into());
+        }
+        Ok(())
     }
 
     async fn stop(&self) {
@@ -516,9 +559,12 @@ where
     #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
     async fn exchange_mapped_addr(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        // Giga: first, before choosing a port, holding a STUN mapping or
+        // dialing back.
+        self.ensure_caller_entitled(&controller).await?;
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -608,6 +654,13 @@ where
 
         loop {
             backoff.sleep_for_next_backoff().await;
+            if !self.peer_source.direct_tcp_entitled(dst_peer_id).await {
+                tracing::info!(
+                    dst_peer_id,
+                    "tcp hole punch initiator stopped (no direct TCP entitlement)"
+                );
+                break;
+            }
             if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
                 break;
             }
@@ -626,6 +679,10 @@ where
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
+        // Giga: first, before choosing a port or holding a STUN mapping.
+        if !self.peer_source.direct_tcp_entitled(dst_peer_id).await {
+            anyhow::bail!("peer {dst_peer_id} is not entitled for direct TCP");
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
@@ -785,6 +842,13 @@ where
                 );
                 continue;
             }
+            if !self.peer_source.direct_tcp_entitled(peer_id).await {
+                tracing::debug!(
+                    peer_id,
+                    "tcp hole punch task collect skip peer without direct TCP entitlement"
+                );
+                continue;
+            }
 
             tracing::info!(
                 peer_id,
@@ -877,8 +941,15 @@ where
             transport_sink: transport_sink.clone(),
             blacklist: TcpHolePunchBlacklist::new(),
         });
+        let entitlement_source: Weak<P> = Arc::downgrade(&peer_source);
         Self {
-            server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
+            server: TcpHolePunchServer::new(
+                host,
+                stun,
+                socket_context,
+                transport_sink,
+                entitlement_source,
+            ),
             client: PeerTaskManager::new_with_external_signal(
                 TcpHolePunchPeerTaskLauncher(data),
                 Some(peer_source.p2p_demand_notify()),
@@ -1061,6 +1132,279 @@ mod tests {
             .await,
             Err(TcpHolePunchTransportError::Admission(_))
         ));
+    }
+
+    /// Giga: counts STUN mapping requests; reports a punchable NAT.
+    #[derive(Default)]
+    struct CountingStun {
+        tcp_mappings: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StunInfoProvider for CountingStun {
+        fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+            crate::proto::common::StunInfo {
+                tcp_nat_type: NatType::PortRestricted as i32,
+                ..Default::default()
+            }
+        }
+
+        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("not used")
+        }
+
+        async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
+            self.tcp_mappings.fetch_add(1, Ordering::Relaxed);
+            Ok(SocketAddr::new("198.51.100.2".parse().unwrap(), local_port))
+        }
+
+        fn update_stun_info(&self) {}
+    }
+
+    #[derive(Default)]
+    struct CountingTransportSink {
+        transports: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for CountingTransportSink {
+        type ConnectedSocket = crate::host::testkit::TestTcpSocket;
+        type AcceptedSocket = crate::host::testkit::TestTcpSocket;
+
+        async fn add_connected_transport(
+            &self,
+            _socket: Self::ConnectedSocket,
+            _requested_url: url::Url,
+            _admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.transports.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn add_accepted_transport(
+            &self,
+            _socket: Self::AcceptedSocket,
+            _local_url: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.transports.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Giga: a peer source whose direct-TCP entitlement is a fixed list.
+    #[derive(Default)]
+    struct EntitlementPeerSource {
+        entitled: Vec<PeerId>,
+        candidates: Vec<TcpPunchCandidate>,
+        rpc_stubs: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchPeerSource for EntitlementPeerSource {
+        fn local_peer_id(&self) -> PeerId {
+            1
+        }
+
+        fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+            P2pPolicyFlags::default()
+        }
+
+        fn tcp_hole_punching_disabled(&self) -> bool {
+            false
+        }
+
+        fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+            Arc::new(ExternalTaskSignal::new())
+        }
+
+        async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+            self.candidates.clone()
+        }
+
+        async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
+            self.entitled.contains(&peer_id)
+        }
+
+        fn rpc_stub(
+            &self,
+            _dst_peer_id: PeerId,
+        ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            self.rpc_stubs.fetch_add(1, Ordering::Relaxed);
+            panic!("the RPC stub must not be used in these tests")
+        }
+    }
+
+    type TestHost = crate::host::testkit::TestHost;
+
+    struct PunchFixture {
+        host: Arc<TestHost>,
+        stun: Arc<CountingStun>,
+        sink: Arc<CountingTransportSink>,
+        peer_source: Arc<EntitlementPeerSource>,
+    }
+
+    impl PunchFixture {
+        fn new(peer_source: EntitlementPeerSource) -> Self {
+            Self {
+                host: Arc::new(TestHost::default()),
+                stun: Arc::new(CountingStun::default()),
+                sink: Arc::new(CountingTransportSink::default()),
+                peer_source: Arc::new(peer_source),
+            }
+        }
+
+        fn server(&self) -> Arc<TcpHolePunchServer<TestHost>> {
+            let peer_source: Weak<EntitlementPeerSource> = Arc::downgrade(&self.peer_source);
+            TcpHolePunchServer::new(
+                self.host.clone(),
+                self.stun.clone(),
+                SocketContext::default(),
+                self.sink.clone(),
+                peer_source,
+            )
+        }
+
+        fn initiator(&self) -> TcpHolePunchConnectorData<TestHost, EntitlementPeerSource> {
+            TcpHolePunchConnectorData {
+                host: self.host.clone(),
+                stun: self.stun.clone(),
+                socket_context: SocketContext::default(),
+                peer_source: self.peer_source.clone(),
+                transport_sink: self.sink.clone(),
+                blacklist: TcpHolePunchBlacklist::new(),
+            }
+        }
+
+        /// Ports chosen, STUN mappings held, transports admitted.
+        fn work_done(&self) -> (usize, usize, usize) {
+            (
+                self.host.tcp_binds.load(Ordering::Relaxed),
+                self.stun.tcp_mappings.load(Ordering::Relaxed),
+                self.sink.transports.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    fn punch_request() -> TcpHolePunchRequest {
+        TcpHolePunchRequest {
+            connector_mapped_addr: Some("198.51.100.1:40000".parse::<SocketAddr>().unwrap().into()),
+        }
+    }
+
+    fn controller_from(peer_id: Option<PeerId>) -> BaseController {
+        let mut controller = BaseController::default();
+        if let Some(peer_id) = peer_id {
+            controller.set_peer_ids(peer_id, 1);
+        }
+        controller
+    }
+
+    #[tokio::test]
+    async fn exchange_mapped_addr_refuses_unknown_caller_before_any_work() {
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        let error = fixture
+            .server()
+            .exchange_mapped_addr(controller_from(None), punch_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED));
+        assert_eq!(fixture.work_done(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn exchange_mapped_addr_refuses_unentitled_caller_before_any_work() {
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        let error = fixture
+            .server()
+            .exchange_mapped_addr(controller_from(Some(8)), punch_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED));
+        assert_eq!(fixture.work_done(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn exchange_mapped_addr_refuses_when_peer_source_is_gone() {
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        let server = fixture.server();
+        drop(fixture.peer_source);
+        let error = server
+            .exchange_mapped_addr(controller_from(Some(7)), punch_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED));
+        assert_eq!(fixture.host.tcp_binds.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.stun.tcp_mappings.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn exchange_mapped_addr_serves_entitled_caller() {
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        // The server is not started, so it stops right after taking the
+        // mapping, before dialing back.
+        let error = fixture
+            .server()
+            .exchange_mapped_addr(controller_from(Some(7)), punch_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, rpc_types::error::Error::Shutdown));
+        assert_eq!(fixture.work_done(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn initiator_refuses_unentitled_peer_before_any_work() {
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        let initiator = fixture.initiator();
+        assert!(initiator.do_punch_as_initiator(8).await.is_err());
+        assert_eq!(fixture.work_done(), (0, 0, 0));
+        assert_eq!(fixture.peer_source.rpc_stubs.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn task_collection_skips_unentitled_peers() {
+        let candidate = |peer_id| TcpPunchCandidate {
+            peer_id,
+            tcp_nat_type: NatType::PortRestricted,
+            feature_flag: None,
+            has_direct_connection: false,
+            has_recent_traffic: true,
+        };
+        let fixture = PunchFixture::new(EntitlementPeerSource {
+            entitled: vec![7],
+            candidates: vec![candidate(7), candidate(8)],
+            ..Default::default()
+        });
+        assert_eq!(fixture.initiator().collect_peers_need_task().await, vec![7]);
+    }
+
+    #[test]
+    fn entitlement_refusal_blacklists_the_responder() {
+        let blacklist = TcpHolePunchBlacklist::new();
+        let refused: Result<(), _> = Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+            "remote: {DIRECT_TCP_ENTITLEMENT_DENIED}"
+        )));
+        assert!(handle_rpc_result(refused, 9, &blacklist).is_err());
+        assert!(blacklist.contains(9));
+        let other: Result<(), _> = Err(rpc_types::error::Error::ExecutionError(anyhow::anyhow!(
+            "tcp nat type unknown not supported"
+        )));
+        assert!(handle_rpc_result(other, 10, &blacklist).is_err());
+        assert!(!blacklist.contains(10));
     }
 
     #[test]
