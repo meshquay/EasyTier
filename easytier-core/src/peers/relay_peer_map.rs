@@ -13,7 +13,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         conn::{
-            interop::guard_relay_handshake_for_next_hop,
+            interop::{guard_relay_handshake_for_next_hop, wire_encryption_algorithm},
             peer_map::PeerMap,
             peer_session::{PeerSession, PeerSessionAction, PeerSessionStore, SessionKey},
         },
@@ -426,7 +426,9 @@ impl RelayPeerMap {
             version: RELAY_NOISE_VERSION,
             a_session_generation,
             a_conn_id: Some(a_conn_id.into()),
-            client_encryption_algorithm: self.context.flags().encryption_algorithm,
+            client_encryption_algorithm: wire_encryption_algorithm(
+                &self.context.flags().encryption_algorithm,
+            ),
         };
         let payload = msg1_pb.encode_to_vec();
         let mut out = vec![0u8; 4096];
@@ -656,7 +658,7 @@ impl RelayPeerMap {
         }
 
         let server_network_name = self.context.network_name();
-        let algo = self.context.flags().encryption_algorithm;
+        let algo = wire_encryption_algorithm(&self.context.flags().encryption_algorithm);
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
         let upsert = self
             .peer_session_store

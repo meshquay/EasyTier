@@ -13,7 +13,7 @@
 //! enough: every guard below concerns the next hop or the connected peer.
 
 use crate::{
-    config::PeerId,
+    config::{EncryptionAlgorithm, PeerId},
     packet::{PacketType, ZCPacket},
 };
 
@@ -28,6 +28,39 @@ pub(crate) fn is_legacy_263_peer(remote_features: &[String]) -> bool {
     !remote_features
         .iter()
         .any(|feature| feature == WIRE_27_MARKER_FEATURE)
+}
+
+/// The algorithm name to put into Noise and relay handshakes.
+///
+/// 2.6.3 parses only the canonical names (`xor`, `aes-gcm`, `aes-256-gcm`,
+/// `chacha20`) and silently uses `aes-gcm` for anything else, so an alias
+/// such as `chacha20-poly1305` would make both ends pick different ciphers.
+/// Unknown names are passed through unchanged; local configuration is
+/// validated elsewhere.
+pub(crate) fn wire_encryption_algorithm(configured: &str) -> String {
+    configured
+        .parse::<EncryptionAlgorithm>()
+        .map(|algorithm| algorithm.to_string())
+        .unwrap_or_else(|_| configured.to_owned())
+}
+
+/// The algorithm a peer actually uses for the name it announced.
+///
+/// 2.6.3 encrypts with `aes-gcm` when its own configured name is empty or
+/// unknown (2.6.3 `peers/encrypt/mod.rs` `create_encryptor`), so decrypting
+/// its traffic needs the same fallback. Known names, aliases included, map
+/// to their canonical name.
+pub(crate) fn peer_announced_encryption_algorithm(announced: &str) -> String {
+    match announced.parse::<EncryptionAlgorithm>() {
+        Ok(algorithm) => algorithm.to_string(),
+        Err(_) => {
+            tracing::warn!(
+                announced,
+                "peer announced an unknown encryption algorithm, using the 2.6.3 default aes-gcm"
+            );
+            EncryptionAlgorithm::AesGcm.to_string()
+        }
+    }
 }
 
 /// Clear LATENCY_FIRST on a relay handshake before it reaches a 2.6.3 hop.
@@ -90,5 +123,34 @@ mod tests {
             "udp-fec-v1".to_owned(),
             WIRE_27_MARKER_FEATURE.to_owned()
         ]));
+    }
+
+    #[test]
+    fn wire_names_are_the_canonical_263_names() {
+        for (configured, sent) in [
+            ("aes-gcm", "aes-gcm"),
+            ("AES-GCM", "aes-gcm"),
+            ("openssl-aes-gcm", "aes-gcm"),
+            ("aes-256-gcm", "aes-256-gcm"),
+            ("openssl-aes-256-gcm", "aes-256-gcm"),
+            ("chacha20", "chacha20"),
+            ("chacha20-poly1305", "chacha20"),
+            ("openssl-chacha20", "chacha20"),
+            ("xor", "xor"),
+        ] {
+            assert_eq!(wire_encryption_algorithm(configured), sent, "{configured}");
+        }
+        assert_eq!(wire_encryption_algorithm("future-cipher"), "future-cipher");
+    }
+
+    #[test]
+    fn unknown_or_empty_peer_names_follow_the_263_fallback() {
+        assert_eq!(peer_announced_encryption_algorithm(""), "aes-gcm");
+        assert_eq!(peer_announced_encryption_algorithm("typo"), "aes-gcm");
+        assert_eq!(
+            peer_announced_encryption_algorithm("chacha20-poly1305"),
+            "chacha20"
+        );
+        assert_eq!(peer_announced_encryption_algorithm("xor"), "xor");
     }
 }

@@ -30,6 +30,7 @@ use crate::foundation::time::{Duration, timeout};
 
 use super::{
     fec::{PeerConnFec, PeerConnFecIo},
+    interop::wire_encryption_algorithm,
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
     peer_session::{PeerSession, PeerSessionAction},
@@ -387,7 +388,8 @@ impl PeerConn {
         };
 
         let conn_id = PeerConnId::new_v4();
-        let my_encrypt_algo = flags.encryption_algorithm;
+        // 2.6.3 peers understand only canonical algorithm names.
+        let my_encrypt_algo = wire_encryption_algorithm(&flags.encryption_algorithm);
 
         PeerConn {
             conn_id,
@@ -1106,7 +1108,7 @@ impl PeerConn {
             (2, None)
         };
 
-        let algo = self.context.flags().encryption_algorithm.clone();
+        let algo = wire_encryption_algorithm(&self.context.flags().encryption_algorithm);
         let UpsertResponderSessionReturn {
             session,
             action,
