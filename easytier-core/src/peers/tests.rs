@@ -587,3 +587,58 @@ async fn peer_map_reselects_cached_connection_after_close() {
         Some(first_conn_id)
     );
 }
+
+#[tokio::test]
+async fn hole_punched_peer_carries_data_after_first_pong() {
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let client_ctx = Arc::new(NoopPeerContext::default());
+    let server_ctx = Arc::new(NoopPeerContext::default());
+
+    let mut client_conn = PeerConn::new_with_peer_id_hint_and_origin(
+        1,
+        client_ctx.clone(),
+        client_tunnel,
+        None,
+        peer_session_store.clone(),
+        PeerConnectionOrigin::TcpHolePunch,
+    );
+    let mut server_conn = PeerConn::new(2, server_ctx.clone(), server_tunnel, peer_session_store);
+    let (client_ret, server_ret) = tokio::join!(
+        client_conn.do_handshake_as_client(),
+        server_conn.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+
+    let (client_tx, _client_rx) = create_packet_recv_chan();
+    let (server_tx, _server_rx) = create_packet_recv_chan();
+    let client_map = PeerMap::new(client_tx, client_ctx, 1);
+    let server_map = PeerMap::new(server_tx, server_ctx, 2);
+
+    // The server is not reading yet, so the first ping stays unanswered.
+    client_map.add_new_peer_conn(client_conn).await.unwrap();
+    assert!(client_map.has_peer(2));
+    assert!(client_map.list_peers_with_conn().await.is_empty());
+    assert_eq!(
+        client_map
+            .get_gateway_peer_id(2, crate::peers::route::NextHopPolicy::LeastHop)
+            .await,
+        None
+    );
+
+    server_map.add_new_peer_conn(server_conn).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while client_map.list_peers_with_conn().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client_map
+            .get_gateway_peer_id(2, crate::peers::route::NextHopPolicy::LeastHop)
+            .await,
+        Some(2)
+    );
+}
