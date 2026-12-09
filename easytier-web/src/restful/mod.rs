@@ -234,7 +234,7 @@ impl RestfulServer {
         match config {
             Ok(c) => Ok(GenerateConfigResponse {
                 error: None,
-                toml_config: Some(c.dump()),
+                toml_config: Some(c.dump_redacted()),
             }
             .into()),
             Err(e) => Ok(GenerateConfigResponse {
@@ -432,5 +432,33 @@ async fn internal_auth_middleware(
                 r#"{"error":"unauthorized: invalid or missing X-Internal-Auth header"}"#,
             ))
             .unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::{GenerateConfigRequest, RestfulServer};
+    use axum::Json;
+    use easytier::proto::api::manage::{NetworkConfig, NetworkingMethod};
+
+    #[tokio::test]
+    async fn generate_config_response_redacts_network_secret() {
+        let response = RestfulServer::handle_generate_config(Json(GenerateConfigRequest {
+            config: NetworkConfig {
+                network_name: Some("redaction-test".to_string()),
+                network_secret: Some("super-secret-network-value".to_string()),
+                networking_method: Some(NetworkingMethod::Standalone as i32),
+                ..Default::default()
+            },
+        }))
+        .await
+        .unwrap();
+
+        let toml = response
+            .0
+            .toml_config
+            .expect("config generation should return TOML");
+        assert!(!toml.contains("super-secret-network-value"));
+        assert!(toml.contains("<redacted>"));
     }
 }
