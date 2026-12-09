@@ -145,6 +145,8 @@ impl PeerRuntimeSnapshot {
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
             drops_relay_data: flags.disable_relay_data,
+            // TODO(WP3b): advertise the FakeTCP punch capability bit here
+            // (with enable_faketcp_hole_punching and a capable host).
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -1039,7 +1041,10 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
             PeerEvent::PeerConnAdded(info) => CoreEvent::PeerConnAdded(info),
             PeerEvent::PeerConnRemoved(info) => CoreEvent::PeerConnRemoved(info),
-            PeerEvent::PeerConnConfirmed(_) => return,
+            PeerEvent::PeerConnConfirmed(peer_id) => {
+                tracing::debug!(peer_id, "peer connection answered its first ping");
+                return;
+            }
         };
         self.events.emit(event);
     }
