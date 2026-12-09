@@ -133,6 +133,17 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     /// check_direct_tcp_entitlement`).
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool;
 
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`), for example for a
+    /// responder checking its caller. By default the peer's candidate entry
+    /// answers, so a peer missing from `candidates` reads false.
+    async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        self.candidates()
+            .await
+            .iter()
+            .any(|candidate| candidate.peer_id == peer_id && candidate.supports_faketcp_punch)
+    }
+
     fn rpc_stub(
         &self,
         dst_peer_id: PeerId,
@@ -3027,6 +3038,13 @@ mod tests {
                     if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
             });
             assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
+
+            // The by-id accessor reads the same bit; an unlisted peer has none.
+            assert_eq!(
+                data.peer_source.peer_supports_faketcp_punch(2).await,
+                offered != 0
+            );
+            assert!(!data.peer_source.peer_supports_faketcp_punch(3).await);
         }
     }
 
@@ -3448,6 +3466,7 @@ mod tests {
             peer_id,
             tcp_nat_type: NatType::PortRestricted,
             feature_flag: None,
+            supports_faketcp_punch: false,
             has_direct_connection: false,
             has_recent_traffic: true,
         };
@@ -3615,6 +3634,8 @@ mod tests {
                 peer_id: 8,
                 tcp_nat_type: NatType::Symmetric,
                 feature_flag: None,
+                // Capable, so only the missing entitlement stops FakeTCP.
+                supports_faketcp_punch: true,
                 has_direct_connection: false,
                 has_recent_traffic: true,
             }],

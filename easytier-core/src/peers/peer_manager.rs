@@ -1773,6 +1773,16 @@ impl PeerManagerCore {
         self.check_direct_tcp_entitlement(peer_id).await
     }
 
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`). False for a peer
+    /// without route info.
+    pub async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        self.route
+            .get_peer_info(peer_id)
+            .await
+            .is_some_and(|info| info.supports_faketcp_punch)
+    }
+
     /// Giga: whether the credential behind Noise static key `peer_pubkey` in
     /// `network_name` (this node's network or a foreign network it serves)
     /// grants direct TCP. This is the check applied when a link is admitted.

@@ -209,6 +209,11 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::check_hole_punch_entitlement(self, peer_id).await
     }
 
+    /// Reads the route info directly, whatever the candidate filters.
+    async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::peer_supports_faketcp_punch(self, peer_id).await
+    }
+
     fn rpc_stub(
         &self,
         dst_peer_id: PeerId,
