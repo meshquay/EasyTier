@@ -37,10 +37,16 @@ impl NativeInstanceEnvironment {
 
 pub(crate) fn native_instance_host(global_ctx: ArcGlobalCtx) -> Arc<NativeInstanceHost> {
     let runtime = native_host_runtime();
-    Arc::new(ConnectorHostAdapter::new(
-        runtime.clone(),
-        Arc::new(NativeInstanceEnvironment::new(global_ctx, runtime)),
-    ))
+    // Giga off-switch: with FakeTCP off this instance opens no FakeTCP socket
+    // or listener at all (no WinDivert handle), whoever asks.
+    let faketcp_enabled = crate::tunnel::protocol::faketcp_enabled(&global_ctx);
+    Arc::new(
+        ConnectorHostAdapter::new(
+            runtime.clone(),
+            Arc::new(NativeInstanceEnvironment::new(global_ctx, runtime)),
+        )
+        .with_faketcp_enabled(faketcp_enabled),
+    )
 }
 
 impl ConnectorEnvironment for NativeInstanceEnvironment {

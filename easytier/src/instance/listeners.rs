@@ -10,7 +10,12 @@ use easytier_core::socket::SocketListener;
 use crate::common::netns::NetNS;
 use crate::socket::tcp::RuntimeTcpSocket;
 
-pub(crate) struct RuntimeExternalListenerFactory;
+/// `faketcp` is Giga's off-switch: a `faketcp://` listener opens WinDivert, so
+/// the factory takes the scheme only when the node enables FakeTCP
+/// (`tunnel::protocol::faketcp_enabled`).
+pub(crate) struct RuntimeExternalListenerFactory {
+    pub(crate) faketcp: bool,
+}
 
 impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     for RuntimeExternalListenerFactory
@@ -18,7 +23,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     #[allow(clippy::match_like_matches_macro)]
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
-            "faketcp" => cfg!(feature = "faketcp"),
+            "faketcp" => cfg!(feature = "faketcp") && self.faketcp,
             "unix" => cfg!(unix),
             _ => false,
         }
@@ -170,14 +175,17 @@ mod tests {
 
     #[test]
     fn external_listener_capabilities_follow_native_build() {
-        let factory = RuntimeExternalListenerFactory;
+        for faketcp in [false, true] {
+            let factory = RuntimeExternalListenerFactory { faketcp };
 
-        assert_eq!(
-            factory.supports_scheme("faketcp"),
-            cfg!(feature = "faketcp")
-        );
-        assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
-        assert!(!factory.supports_scheme("tcp"));
+            // Giga off-switch: no FakeTCP listener unless the node enables FakeTCP.
+            assert_eq!(
+                factory.supports_scheme("faketcp"),
+                faketcp && cfg!(feature = "faketcp")
+            );
+            assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
+            assert!(!factory.supports_scheme("tcp"));
+        }
     }
 
     #[cfg(unix)]

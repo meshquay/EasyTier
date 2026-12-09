@@ -357,6 +357,16 @@ fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
 }
 
 fn unsupported_listener(url: &Url) -> ListenerPlanFailure {
+    // Giga off-switch: a `faketcp://` listener opens WinDivert, so a node with
+    // FakeTCP off plans none. The listener is skipped with an ERROR line; the
+    // node's other listeners start as usual.
+    if url.scheme() == "faketcp" {
+        tracing::error!(%url, "faketcp listener skipped: FakeTCP is not enabled on this node");
+        return ListenerPlanFailure {
+            url: url.clone(),
+            message: format!("faketcp listener {url} skipped: FakeTCP is not enabled on this node"),
+        };
+    }
     ListenerPlanFailure {
         url: url.clone(),
         message: format!("failed to get listener by url: {url}, maybe not supported"),

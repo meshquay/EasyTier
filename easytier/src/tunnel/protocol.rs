@@ -38,13 +38,23 @@ fn runtime_server_protocol_adapter(global_ctx: &ArcGlobalCtx) -> RuntimeServerPr
     }
 }
 
+/// Giga: whether this node may dial or listen on `faketcp://`. Either one
+/// opens WinDivert (or a raw socket), so it needs the build feature AND the
+/// node's FakeTCP switch, `enable_faketcp_hole_punching` (the gateway runner
+/// leaves it off for `faketcp:false`). The feature alone used to be enough, so
+/// a node with FakeTCP off still dialed `faketcp://` URLs and opened
+/// configured FakeTCP listeners. A node with FakeTCP on is unchanged.
+pub(crate) fn faketcp_enabled(global_ctx: &ArcGlobalCtx) -> bool {
+    cfg!(feature = "faketcp") && global_ctx.get_flags().enable_faketcp_hole_punching
+}
+
 pub(crate) fn runtime_client_protocol_upgrader(
     global_ctx: ArcGlobalCtx,
 ) -> Arc<dyn ClientProtocolUpgrader<RuntimeTcpSocket>> {
     Arc::new(CoreClientProtocolUpgrader::with_external(
         CoreClientProtocolConfig {
             unix: cfg!(unix),
-            faketcp: cfg!(feature = "faketcp"),
+            faketcp: faketcp_enabled(&global_ctx),
         },
         Arc::new(runtime_client_protocol_adapter(&global_ctx)),
     ))
@@ -56,7 +66,7 @@ pub(crate) fn runtime_server_protocol_upgrader(
     Arc::new(CoreServerProtocolUpgrader::with_external(
         CoreServerProtocolConfig {
             unix: cfg!(unix),
-            faketcp: cfg!(feature = "faketcp"),
+            faketcp: faketcp_enabled(&global_ctx),
         },
         Arc::new(runtime_server_protocol_adapter(&global_ctx)),
     ))
@@ -188,10 +198,8 @@ mod tests {
         assert_eq!(upgrader.supports_scheme("wss"), cfg!(feature = "websocket"));
         assert_eq!(upgrader.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(upgrader.supports_scheme("quic"), cfg!(feature = "quic"));
-        assert_eq!(
-            upgrader.supports_scheme("faketcp"),
-            cfg!(feature = "faketcp")
-        );
+        // FakeTCP is off by default: no `faketcp://` dial without the switch.
+        assert!(!upgrader.supports_scheme("faketcp"));
 
         let server_external = runtime_server_protocol_adapter(&global_ctx);
         assert!(!server_external.supports_scheme("tcp"));
@@ -215,6 +223,7 @@ mod tests {
         );
 
         let server = runtime_server_protocol_upgrader(global_ctx);
+        assert!(!server.supports_scheme("faketcp"));
         assert!(server.supports_scheme("tcp"));
         assert!(server.supports_scheme("udp"));
         assert!(server.supports_scheme("ring"));
@@ -222,6 +231,31 @@ mod tests {
         assert_eq!(server.supports_scheme("ws"), cfg!(feature = "websocket"));
         assert_eq!(server.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(server.supports_scheme("quic"), cfg!(feature = "quic"));
+    }
+
+    /// Giga off-switch: `faketcp://` dials and listeners follow the node's
+    /// FakeTCP switch, not just the build feature. Off (the gateway runner's
+    /// `faketcp:false`): neither upgrader takes `faketcp`, so no connector or
+    /// listener opens WinDivert. On: both take it, as before.
+    #[test]
+    fn faketcp_scheme_follows_the_nodes_faketcp_switch() {
+        for enabled in [false, true] {
+            let global_ctx = get_mock_global_ctx();
+            let mut flags = global_ctx.get_flags();
+            flags.enable_faketcp_hole_punching = enabled;
+            global_ctx.set_flags(flags);
+            let expected = enabled && cfg!(feature = "faketcp");
+
+            let client = runtime_client_protocol_upgrader(global_ctx.clone());
+            assert_eq!(client.supports_scheme("faketcp"), expected, "{enabled}");
+            assert!(client.supports_scheme("tcp"));
+            assert!(client.supports_scheme("udp"));
+
+            let server = runtime_server_protocol_upgrader(global_ctx);
+            assert_eq!(server.supports_scheme("faketcp"), expected, "{enabled}");
+            assert!(server.supports_scheme("tcp"));
+            assert!(server.supports_scheme("udp"));
+        }
     }
 
     #[cfg(feature = "websocket")]

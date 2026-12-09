@@ -48,6 +48,18 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 }
 
 /// Checks supported connector and discovery schemes without resolving the URL.
+/// Giga off-switch: whether a configured `faketcp://` peer is skipped. Dialing
+/// it opens WinDivert, so a node whose protocol upgrader does not take
+/// `faketcp` (FakeTCP off) skips it with an ERROR line. It is skipped, not
+/// refused: the core starts and keeps all its other peers.
+pub(crate) fn skip_faketcp_peer(url: &Url, faketcp_supported: bool) -> bool {
+    if url.scheme() != "faketcp" || faketcp_supported {
+        return false;
+    }
+    tracing::error!(%url, "faketcp peer skipped: FakeTCP is not enabled on this node");
+    true
+}
+
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
         Ok(())
@@ -460,6 +472,9 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
+        if skip_faketcp_peer(&url, self.data.protocol.supports_scheme("faketcp")) {
+            return Ok(());
+        }
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -1257,6 +1272,18 @@ mod tests {
         }
         assert!(ManualTransport::from_url(&"http://127.0.0.1:1".parse().unwrap()).is_err());
         assert!(validate_manual_url(&"http://127.0.0.1:1".parse().unwrap()).is_ok());
+    }
+
+    /// Giga off-switch: a `faketcp://` peer is skipped only while FakeTCP is
+    /// off; other schemes, and every peer with FakeTCP on, are kept.
+    #[test]
+    fn faketcp_peers_are_skipped_only_while_faketcp_is_off() {
+        let faketcp: Url = "faketcp://198.51.100.7:11013".parse().unwrap();
+        let tcp: Url = "tcp://198.51.100.7:11010".parse().unwrap();
+        assert!(skip_faketcp_peer(&faketcp, false));
+        assert!(!skip_faketcp_peer(&faketcp, true));
+        assert!(!skip_faketcp_peer(&tcp, false));
+        assert!(!skip_faketcp_peer(&tcp, true));
     }
 
     #[tokio::test]

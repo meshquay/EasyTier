@@ -150,6 +150,7 @@ pub struct ConnectorHostAdapter<S, E> {
     sockets: Arc<S>,
     environment: Arc<E>,
     interface_addrs: InterfaceAddrCache,
+    faketcp_enabled: bool,
 }
 
 impl<S, E> ConnectorHostAdapter<S, E> {
@@ -158,7 +159,25 @@ impl<S, E> ConnectorHostAdapter<S, E> {
             sockets,
             environment,
             interface_addrs: InterfaceAddrCache::new(INTERFACE_ADDR_CACHE_TTL),
+            faketcp_enabled: true,
         }
+    }
+
+    /// Giga off-switch: whether this instance may open FakeTCP sockets and
+    /// listeners (WinDivert on Windows). An instance with FakeTCP off refuses
+    /// them here, below every connector, listener and punch path, so no
+    /// WinDivert handle is opened whoever asks. On by default, as before.
+    pub fn with_faketcp_enabled(mut self, enabled: bool) -> Self {
+        self.faketcp_enabled = enabled;
+        self
+    }
+
+    fn refuse_faketcp(&self, what: &str) -> anyhow::Result<()> {
+        if self.faketcp_enabled {
+            return Ok(());
+        }
+        tracing::error!("FakeTCP {what} refused: FakeTCP is not enabled on this node");
+        anyhow::bail!("FakeTCP {what} refused: FakeTCP is not enabled on this node")
     }
 }
 
@@ -182,10 +201,17 @@ where
     type Socket = S::Socket;
 
     fn supports_faketcp_hole_punch(&self) -> bool {
-        self.sockets.supports_faketcp_hole_punch()
+        self.faketcp_enabled && self.sockets.supports_faketcp_hole_punch()
     }
 
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+        if matches!(
+            options.purpose,
+            crate::socket::tcp::TcpSocketPurpose::FakeTcp
+                | crate::socket::tcp::TcpSocketPurpose::FakeTcpHolePunch
+        ) {
+            self.refuse_faketcp("socket")?;
+        }
         self.sockets.connect_tcp(options).await
     }
 
@@ -195,6 +221,8 @@ where
         targets: Vec<SocketAddr>,
         ttl: Option<u8>,
     ) -> anyhow::Result<usize> {
+        // The SYN spray runs only in FakeTCP punch rounds (`run_spray_round`).
+        self.refuse_faketcp("SYN spray")?;
         self.sockets.spray_tcp_syn(local, targets, ttl).await
     }
 }
@@ -208,6 +236,9 @@ where
     type Listener = S::Listener;
 
     async fn bind_tcp(&self, options: TcpListenOptions) -> anyhow::Result<Arc<Self::Listener>> {
+        if options.purpose == crate::socket::tcp::TcpListenPurpose::FakeTcpHolePunch {
+            self.refuse_faketcp("punch listener")?;
+        }
         self.sockets.bind_tcp(options).await
     }
 }
@@ -363,6 +394,75 @@ mod tests {
                 ConnectorHostAdapter::new(Arc::new(FakeTcpCapability(supported)), Arc::new(()));
             assert_eq!(adapter.supports_faketcp_hole_punch(), supported);
         }
+    }
+
+    /// Giga off-switch: an instance with FakeTCP off refuses every FakeTCP
+    /// socket, the SYN spray and the punch listener before the socket runtime
+    /// is asked (so no WinDivert handle), and reports no FakeTCP punch
+    /// support. Other sockets, and an instance with FakeTCP on, are unchanged.
+    #[tokio::test]
+    async fn connector_adapter_refuses_faketcp_sockets_while_faketcp_is_off() {
+        use crate::socket::tcp::TcpSocketPurpose;
+
+        let options = |purpose| {
+            TcpConnectOptions::direct_connect(SocketAddr::from(([198, 51, 100, 7], 11013)))
+                .with_purpose(purpose)
+        };
+        let off = ConnectorHostAdapter::new(Arc::new(FakeTcpCapability(true)), Arc::new(()))
+            .with_faketcp_enabled(false);
+        assert!(!off.supports_faketcp_hole_punch());
+        for purpose in [
+            TcpSocketPurpose::FakeTcp,
+            TcpSocketPurpose::FakeTcpHolePunch,
+        ] {
+            let Err(error) = off.connect_tcp(options(purpose)).await else {
+                panic!("the test socket runtime never connects");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("FakeTCP is not enabled on this node"),
+                "{error:#}"
+            );
+        }
+        let Err(error) = off
+            .spray_tcp_syn(
+                SocketAddr::from(([0, 0, 0, 0], 21000)),
+                vec![SocketAddr::from(([198, 51, 100, 7], 31000))],
+                None,
+            )
+            .await
+        else {
+            panic!("the test socket runtime never connects");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("FakeTCP is not enabled on this node")
+        );
+        // A plain TCP socket still reaches the socket runtime.
+        let Err(error) = off
+            .connect_tcp(options(TcpSocketPurpose::DirectConnect))
+            .await
+        else {
+            panic!("the test socket runtime never connects");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("unused capability test connection")
+        );
+
+        let on = ConnectorHostAdapter::new(Arc::new(FakeTcpCapability(true)), Arc::new(()));
+        assert!(on.supports_faketcp_hole_punch());
+        let Err(error) = on.connect_tcp(options(TcpSocketPurpose::FakeTcp)).await else {
+            panic!("the test socket runtime never connects");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("unused capability test connection")
+        );
     }
 
     #[tokio::test]

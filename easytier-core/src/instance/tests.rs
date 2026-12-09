@@ -57,6 +57,94 @@ impl ExternalListenerFactory<()> for TestExternalListenerFactory {
     }
 }
 
+struct FakeTcpOffServerProtocol;
+
+#[async_trait]
+impl ServerProtocolUpgrader<()> for FakeTcpOffServerProtocol {
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        matches!(scheme, "ws" | "wss" | "wg" | "quic" | "unix")
+    }
+
+    async fn upgrade_tcp(
+        &self,
+        _socket: (),
+        _local_url: Url,
+    ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+        unreachable!()
+    }
+
+    async fn upgrade_udp(
+        &self,
+        _session: crate::socket::udp::UdpSession,
+        _local_url: Url,
+        _admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
+    ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+        unreachable!()
+    }
+
+    async fn upgrade_byte_stream(
+        &self,
+        _socket: (),
+        _local_url: Url,
+        _remote_url: Option<Url>,
+    ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+        unreachable!()
+    }
+}
+
+/// Giga off-switch: with FakeTCP off the server upgrader does not take
+/// `faketcp`, so a configured `faketcp://` listener is skipped (a plan failure
+/// naming the reason, never an error for the plan) and the other listeners are
+/// planned as usual. With FakeTCP on it is planned, as before.
+#[test]
+fn faketcp_listener_is_skipped_while_faketcp_is_off_and_the_others_stay() {
+    let config = ListenerRuntimeConfig::new(
+        [
+            "tcp://127.0.0.1:1",
+            "udp://127.0.0.1:2",
+            "faketcp://127.0.0.1:6",
+        ]
+        .into_iter()
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap(),
+        false,
+        SocketContext::default(),
+    );
+
+    let off = prepare_listener_plan::<(), ()>(
+        Some(&config),
+        uuid::Uuid::new_v4(),
+        Some(&FakeTcpOffServerProtocol),
+        Some(&TestExternalListenerFactory),
+    )
+    .unwrap();
+    // ring + tcp + udp
+    assert_eq!(off.transports.len(), 3);
+    assert!(off.external.is_empty());
+    assert_eq!(off.failures.len(), 1);
+    assert_eq!(off.failures[0].url.scheme(), "faketcp");
+    assert!(
+        off.failures[0]
+            .message
+            .contains("FakeTCP is not enabled on this node"),
+        "{}",
+        off.failures[0].message
+    );
+
+    let on = prepare_listener_plan::<(), ()>(
+        Some(&config),
+        uuid::Uuid::new_v4(),
+        Some(&TestServerProtocol),
+        Some(&TestExternalListenerFactory),
+    )
+    .unwrap();
+    assert_eq!(on.transports.len(), 3);
+    assert_eq!(on.external.len(), 1);
+    assert_eq!(on.external[0].0.url.scheme(), "faketcp");
+    assert!(on.failures.is_empty());
+}
+
 #[test]
 fn core_plans_transport_and_external_listener_capabilities() {
     let self_id = uuid::Uuid::new_v4();
@@ -688,6 +776,36 @@ mod portable_runtime {
             instance.instance_id(),
             crate::instance::manager::ManagedInstance::instance_id(instance.as_ref())
         );
+    }
+
+    /// Giga off-switch: an instance with FakeTCP off (the default) that is
+    /// configured with a `faketcp://` peer and listener still builds; the
+    /// FakeTCP peer is skipped and its other peer is kept.
+    #[tokio::test]
+    async fn faketcp_peer_is_skipped_while_faketcp_is_off_and_the_instance_still_builds() {
+        let mut config = test_config("faketcp-off");
+        assert!(!config.peer.snapshot.flags.enable_faketcp_hole_punching);
+        config.connectivity.initial_peers = vec![
+            "tcp://198.51.100.7:11010".parse().unwrap(),
+            "faketcp://198.51.100.7:11013".parse().unwrap(),
+        ];
+        config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+            vec![
+                "tcp://0.0.0.0:0".parse().unwrap(),
+                "faketcp://0.0.0.0:0".parse().unwrap(),
+            ],
+            false,
+            SocketContext::default(),
+        ));
+
+        let instance = build_instance(config).unwrap();
+
+        let peers = instance
+            .list_connectors()
+            .into_iter()
+            .map(|connector| connector.url.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(peers, ["tcp://198.51.100.7:11010"]);
     }
 
     #[tokio::test]

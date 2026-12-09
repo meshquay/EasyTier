@@ -119,6 +119,39 @@ impl DirectTransport {
     fn supports_interface_bind(self) -> bool {
         !matches!(self, Self::Tcp(TcpSocketPurpose::FakeTcp))
     }
+
+    fn is_faketcp(self) -> bool {
+        matches!(self, Self::Tcp(TcpSocketPurpose::FakeTcp))
+    }
+}
+
+/// Giga off-switch: the listeners of a peer's ip list this node may dial. A
+/// `faketcp://` listener opens WinDivert, so it is a candidate only when this
+/// node enables FakeTCP; with FakeTCP off it is skipped (DEBUG line) and the
+/// peer's other listeners are dialed as usual.
+fn direct_listener_candidates(
+    listeners: Vec<Url>,
+    enable_ipv6: bool,
+    faketcp_enabled: bool,
+    dst_peer_id: PeerId,
+) -> Vec<Url> {
+    listeners
+        .into_iter()
+        .filter(|listener| listener.scheme() != "ring")
+        .filter(|listener| {
+            if listener.scheme() == "faketcp" && !faketcp_enabled {
+                tracing::debug!(
+                    dst_peer_id,
+                    %listener,
+                    "faketcp listener skipped: FakeTCP is not enabled on this node"
+                );
+                return false;
+            }
+            true
+        })
+        .filter(|listener| mapped_listener_port(listener).is_some() && listener.host().is_some())
+        .filter(|listener| enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_))))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,19 +491,17 @@ where
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
         self.ensure_peer_entitled(dst_peer_id).await?;
-        let mut available_listeners = ip_list
-            .listeners
-            .clone()
-            .into_iter()
-            .map(Into::<Url>::into)
-            .filter(|listener| listener.scheme() != "ring")
-            .filter(|listener| {
-                mapped_listener_port(listener).is_some() && listener.host().is_some()
-            })
-            .filter(|listener| {
-                self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
-            })
-            .collect::<Vec<_>>();
+        let mut available_listeners = direct_listener_candidates(
+            ip_list
+                .listeners
+                .clone()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            self.options.enable_ipv6,
+            self.faketcp_enabled(),
+            dst_peer_id,
+        );
 
         if available_listeners.is_empty() {
             anyhow::bail!("peer {dst_peer_id} has no valid listener");
@@ -684,12 +715,26 @@ where
         Ok(())
     }
 
+    /// Giga off-switch: whether this node may dial `faketcp://` (it opens
+    /// WinDivert): its FakeTCP switch is on and its protocol upgrader takes
+    /// the scheme.
+    fn faketcp_enabled(&self) -> bool {
+        self.peer_manager.faketcp_hole_punching_enabled()
+            && self.protocol.supports_scheme("faketcp")
+    }
+
     async fn connect_ordinary(
         &self,
         dst_peer_id: PeerId,
         url: Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         let transport = DirectTransport::from_url(&url)?;
+        // Giga off-switch: never a FakeTCP socket with FakeTCP off, whoever
+        // asked for this URL.
+        anyhow::ensure!(
+            !transport.is_faketcp() || self.faketcp_enabled(),
+            "faketcp direct connect to {url} refused: FakeTCP is not enabled on this node"
+        );
         let normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
@@ -1394,7 +1439,7 @@ mod entitlement_tests {
             peer_manager::{
                 DIRECT_TCP_ENTITLEMENT_GROUP,
                 direct_tcp_entitlement_tests::{
-                    connect, start_admin, start_credential_node, wait_until,
+                    connect, start_admin, start_credential_node, start_faketcp_admin, wait_until,
                 },
             },
         },
@@ -1581,6 +1626,63 @@ mod entitlement_tests {
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
         })
+    }
+
+    /// Giga off-switch: with FakeTCP off, a peer's `faketcp://` listener is
+    /// never a direct-connect candidate (dialing it opens WinDivert); its other
+    /// listeners still are. With FakeTCP on, nothing changes.
+    #[test]
+    fn faketcp_listeners_are_direct_candidates_only_with_faketcp_on() {
+        let listeners: Vec<Url> = [
+            "tcp://198.51.100.7:11010",
+            "faketcp://198.51.100.7:11013",
+            "udp://198.51.100.7:11010",
+            "ring://local",
+        ]
+        .into_iter()
+        .map(|url| url.parse().unwrap())
+        .collect();
+        let schemes = |faketcp_enabled| {
+            direct_listener_candidates(listeners.clone(), false, faketcp_enabled, 9)
+                .iter()
+                .map(|url| url.scheme().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(schemes(false), ["tcp", "udp"]);
+        assert_eq!(schemes(true), ["tcp", "faketcp", "udp"]);
+    }
+
+    /// Giga off-switch: whoever asks, a node with FakeTCP off refuses a
+    /// `faketcp://` direct dial before any socket is made. With FakeTCP on the
+    /// dial goes ahead, as before (the test host then fails it).
+    #[tokio::test]
+    async fn faketcp_direct_dial_is_refused_before_any_socket_while_faketcp_is_off() {
+        let url: Url = "faketcp://198.51.100.7:11013".parse().unwrap();
+        let off = start_admin(23).await;
+        let error = connector_data(off.clone())
+            .connect_ordinary(9, url.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FakeTCP is not enabled on this node"),
+            "{error:#}"
+        );
+
+        let on = start_faketcp_admin(24).await;
+        let error = connector_data(on.clone())
+            .connect_ordinary(9, url)
+            .await
+            .unwrap_err();
+        assert!(
+            !error.to_string().contains("FakeTCP is not enabled"),
+            "{error:#}"
+        );
+
+        for core in [off, on] {
+            core.clear_resources().await;
+        }
     }
 
     /// A and B are admins; credential peers C (unentitled) and D (entitled)
