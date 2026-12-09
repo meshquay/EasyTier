@@ -131,6 +131,22 @@ cfg_select! {
         }
     }
 
+    // Windows on other architectures (arm64): no WinDivert build, and pnet
+    // is not compiled for Windows.
+    windows => {
+        pub fn create_tun(
+            interface_name: &str,
+            src_addr: Option<SocketAddr>,
+            dst_addr: SocketAddr,
+        ) -> io::Result<Arc<dyn super::stack::Tun>> {
+            let _ = (interface_name, src_addr, dst_addr);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTCP raw driver is unavailable on this platform",
+            ))
+        }
+    }
+
     _ => {
         pub fn create_tun(
             interface_name: &str,
