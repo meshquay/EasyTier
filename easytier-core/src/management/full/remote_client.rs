@@ -13,7 +13,11 @@ use easytier_proto::{
     rpc_types::controller::BaseController,
 };
 
-use crate::config::{api_input::NetworkConfigExt as _, toml::ConfigSource};
+use crate::config::{
+    api::{network_config_has_redacted_secrets, restore_redacted_network_config_secrets},
+    api_input::NetworkConfigExt as _,
+    toml::ConfigSource,
+};
 
 use super::{config_source_from_rpc, config_source_to_rpc};
 
@@ -117,6 +121,16 @@ where
                 RemoteClientError::NotFound(format!("No running network instance: {inst_id}"))
             })?;
             let source = config_source_from_rpc(response.source).unwrap_or(ConfigSource::User);
+            if network_config_has_redacted_secrets(&config) {
+                // The node does not disclose its secrets, so its readback
+                // cannot become a saved configuration. The node applied the
+                // patch and keeps its own TOML file.
+                tracing::warn!(
+                    %inst_id,
+                    "not saving the running configuration: the node redacted its secrets"
+                );
+                return Ok(());
+            }
             (config, source)
         };
         self.get_storage()
@@ -290,6 +304,14 @@ where
             .await?;
 
         if disabled {
+            if network_config_has_redacted_secrets(&cfg) {
+                // Nothing saved holds the secrets the node redacted. Saving
+                // the readback would make a later enable run "<redacted>".
+                return Err(RemoteClientError::Other(format!(
+                    "cannot disable network instance {inst_id}: it has no saved \
+                     configuration and the node does not disclose its secrets"
+                )));
+            }
             self.get_storage()
                 .insert_or_update_user_network_config(
                     identify.clone(),
@@ -430,18 +452,31 @@ where
                     },
                 )
                 .await
-            && let Some(config) = resp.config
+            && let Some(mut config) = resp.config
         {
-            let source = if let Some(source) = config_source_from_rpc(resp.source) {
-                source
-            } else {
+            let source = config_source_from_rpc(resp.source);
+            let redacted = network_config_has_redacted_secrets(&config);
+            let saved = if redacted || source.is_none() {
                 self.get_storage()
                     .get_network_config(identify.clone(), &inst_id.to_string())
                     .await
                     .map_err(RemoteClientError::PersistentError)?
+            } else {
+                None
+            };
+            if redacted && let Some(saved) = &saved {
+                // Nodes redact their secrets. Editors and later runs need the
+                // saved ones, which this side already holds.
+                let saved = saved
+                    .get_network_config()
+                    .map_err(RemoteClientError::PersistentError)?;
+                restore_redacted_network_config_secrets(&mut config, &saved);
+            }
+            let source = source.unwrap_or_else(|| {
+                saved
                     .map(|cfg| cfg.get_runtime_network_config_source())
                     .unwrap_or(ConfigSource::User)
-            };
+            });
             return Ok((config, source));
         }
 
@@ -541,7 +576,7 @@ mod tests {
 
     use easytier_proto::api::{
         config::{ConfigPatchAction, GetConfigRequest, GetConfigResponse, PatchConfigResponse},
-        manage::{NetworkingMethod, VpnPortalClientConfig, VpnPortalConfig},
+        manage::{self, NetworkingMethod, VpnPortalClientConfig, VpnPortalConfig},
     };
 
     use super::*;
@@ -744,6 +779,190 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(RemoteClientError::ClientNotFound)));
+        assert!(manager.storage.lock().unwrap().is_none());
+    }
+
+    /// A node that answers GetNetworkInstanceConfig with a fixed config.
+    struct RuntimeReadback(NetworkConfig);
+
+    #[async_trait]
+    impl WebClientService for RuntimeReadback {
+        type Controller = BaseController;
+
+        async fn validate_config(
+            &self,
+            _: BaseController,
+            _: ValidateConfigRequest,
+        ) -> easytier_proto::rpc_types::error::Result<ValidateConfigResponse> {
+            unreachable!()
+        }
+
+        async fn run_network_instance(
+            &self,
+            _: BaseController,
+            _: RunNetworkInstanceRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::RunNetworkInstanceResponse> {
+            unreachable!()
+        }
+
+        async fn retain_network_instance(
+            &self,
+            _: BaseController,
+            _: manage::RetainNetworkInstanceRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::RetainNetworkInstanceResponse>
+        {
+            unreachable!()
+        }
+
+        async fn collect_network_info(
+            &self,
+            _: BaseController,
+            _: CollectNetworkInfoRequest,
+        ) -> easytier_proto::rpc_types::error::Result<CollectNetworkInfoResponse> {
+            unreachable!()
+        }
+
+        async fn list_network_instance(
+            &self,
+            _: BaseController,
+            _: ListNetworkInstanceRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::ListNetworkInstanceResponse> {
+            unreachable!()
+        }
+
+        async fn delete_network_instance(
+            &self,
+            _: BaseController,
+            _: DeleteNetworkInstanceRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::DeleteNetworkInstanceResponse>
+        {
+            unreachable!()
+        }
+
+        async fn get_network_instance_config(
+            &self,
+            _: BaseController,
+            _: GetNetworkInstanceConfigRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::GetNetworkInstanceConfigResponse>
+        {
+            Ok(manage::GetNetworkInstanceConfigResponse {
+                config: Some(self.0.clone()),
+                ..Default::default()
+            })
+        }
+
+        async fn list_network_instance_meta(
+            &self,
+            _: BaseController,
+            _: ListNetworkInstanceMetaRequest,
+        ) -> easytier_proto::rpc_types::error::Result<manage::ListNetworkInstanceMetaResponse>
+        {
+            unreachable!()
+        }
+    }
+
+    struct ReadbackClientManager {
+        storage: Mutex<Option<SavedConfig>>,
+        readback: NetworkConfig,
+    }
+
+    #[async_trait]
+    impl RemoteClientManager<(), SavedConfig, anyhow::Error> for ReadbackClientManager {
+        fn get_rpc_client(
+            &self,
+            _: (),
+        ) -> Option<Box<dyn WebClientService<Controller = BaseController> + Send>> {
+            Some(Box::new(RuntimeReadback(self.readback.clone())))
+        }
+
+        fn get_storage(&self) -> &impl Storage<(), SavedConfig, anyhow::Error> {
+            &self.storage
+        }
+
+        fn get_config_rpc_client(
+            &self,
+            _: (),
+        ) -> Option<Box<dyn ConfigRpc<Controller = BaseController> + Send>> {
+            Some(Box::new(PatchRpc { fail: false }))
+        }
+    }
+
+    #[tokio::test]
+    async fn portal_patch_never_saves_a_redacted_runtime_readback() {
+        let mut redacted = saved_config();
+        crate::config::api::redact_network_config_secrets(&mut redacted);
+        let manager = ReadbackClientManager {
+            storage: Mutex::new(None),
+            readback: redacted,
+        };
+        manager
+            .handle_patch_vpn_portal_clients((), Uuid::new_v4(), vec![add_client()])
+            .await
+            .unwrap();
+        assert!(manager.storage.lock().unwrap().is_none());
+
+        // A readback that carries its secrets (older cores) is still saved.
+        let readback = saved_config();
+        let manager = ReadbackClientManager {
+            storage: Mutex::new(None),
+            readback: readback.clone(),
+        };
+        manager
+            .handle_patch_vpn_portal_clients((), Uuid::new_v4(), vec![add_client()])
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.storage.lock().unwrap().as_ref().unwrap().0,
+            readback
+        );
+    }
+
+    #[tokio::test]
+    async fn readback_restores_redacted_secrets_from_the_saved_config() {
+        let saved = saved_config();
+        let inst_id = saved.instance_id.as_ref().unwrap().parse().unwrap();
+        let mut redacted = saved.clone();
+        crate::config::api::redact_network_config_secrets(&mut redacted);
+
+        let manager = ReadbackClientManager {
+            storage: Mutex::new(Some(SavedConfig(saved.clone(), ConfigSource::Web))),
+            readback: redacted.clone(),
+        };
+        let (config, source) = manager
+            .handle_get_network_config_with_source((), inst_id)
+            .await
+            .unwrap();
+        assert_eq!(config, saved);
+        assert_eq!(source, ConfigSource::Web);
+
+        // Without a saved configuration the secrets stay redacted.
+        let manager = ReadbackClientManager {
+            storage: Mutex::new(None),
+            readback: redacted.clone(),
+        };
+        let (config, _) = manager
+            .handle_get_network_config_with_source((), inst_id)
+            .await
+            .unwrap();
+        assert_eq!(config, redacted);
+    }
+
+    #[tokio::test]
+    async fn disabling_never_saves_a_redacted_readback() {
+        let mut redacted = saved_config();
+        crate::config::api::redact_network_config_secrets(&mut redacted);
+        let manager = ReadbackClientManager {
+            storage: Mutex::new(None),
+            readback: redacted,
+        };
+
+        // RuntimeReadback panics on delete_network_instance: the instance
+        // must not be removed when its configuration cannot be saved.
+        let result = manager
+            .handle_update_network_state((), Uuid::new_v4(), true)
+            .await;
+
+        assert!(matches!(result, Err(RemoteClientError::Other(_))));
         assert!(manager.storage.lock().unwrap().is_none());
     }
 }
