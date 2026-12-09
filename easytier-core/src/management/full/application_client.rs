@@ -535,11 +535,14 @@ impl<H: ManagementHost> ApplicationClient<H> {
                 if !self.storage.network_configs.contains_key(id) {
                     // Preserve a remotely-created profile where possible, but never require
                     // its retrieval or persistence in order to disconnect it.
+                    // A readback whose secrets the node redacted cannot be
+                    // run again, so it is not kept as a profile.
                     if let Ok(Ok((cfg, source))) = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         self.handle_get_network_config_with_source(app.clone(), *id),
                     )
                     .await
+                        && !crate::config::api::network_config_has_redacted_secrets(&cfg)
                     {
                         let _mutation = self.storage.mutation.lock().unwrap();
                         self.storage.network_configs.insert(
@@ -586,6 +589,12 @@ impl<H: ManagementHost> ApplicationClient<H> {
             .handle_get_network_config_with_source(app.clone(), id)
             .await
             .map_err(|e| e.to_string())?;
+        if crate::config::api::network_config_has_redacted_secrets(&config) {
+            return Err(format!(
+                "cannot enable network instance {id}: it has no saved configuration and \
+                 the node does not disclose its secrets"
+            ));
+        }
         self.run_network(
             app,
             config,
