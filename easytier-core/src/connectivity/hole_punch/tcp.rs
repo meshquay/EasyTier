@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -880,6 +880,9 @@ fn decode_round_token(token: Vec<u8>) -> anyhow::Result<RoundToken> {
 struct ActiveRound {
     cancel: CancellationToken,
     completed: CancellationToken,
+    /// Giga (G6): the caller id that started the round, as it passed the
+    /// caller gate. Only a fallback request from the same id may cancel it.
+    caller: PeerId,
 }
 
 struct RoundCompletion {
@@ -916,6 +919,9 @@ where
     active_rounds: Arc<DashMap<RoundToken, ActiveRound>>,
     /// Giga: the responder rounds in flight, in total and per caller.
     responder_rounds: ResponderRounds,
+    /// Giga (G6): fallback requests whose `previous_round_token` named a
+    /// round of another caller and were not allowed to cancel it.
+    ignored_round_cancels: AtomicU64,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -943,6 +949,7 @@ where
             faketcp_sweep: AtomicBool::new(false),
             active_rounds: Arc::new(DashMap::new()),
             responder_rounds: ResponderRounds::default(),
+            ignored_round_cancels: AtomicU64::new(0),
         })
     }
 
@@ -1075,11 +1082,26 @@ where
             }
             let token = decode_round_token(token)?;
             let previous = self.active_rounds.get(&token).map(|round| round.clone());
-            if let Some(previous) = previous {
-                // Drop the old connect/upgrade future and all its resources
-                // before preparing or returning any replacement TCP mapping.
-                previous.cancel.cancel();
-                previous.completed.cancelled().await;
+            match previous {
+                Some(previous) if previous.caller == caller => {
+                    // Drop the old connect/upgrade future and all its resources
+                    // before preparing or returning any replacement TCP mapping.
+                    previous.cancel.cancel();
+                    previous.completed.cancelled().await;
+                }
+                Some(previous) => {
+                    // Giga (G6): the token belongs to another caller's round.
+                    // The cancel is ignored and counted; the request goes on
+                    // as an ordinary TCP round of its own.
+                    let ignored = self.ignored_round_cancels.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!(
+                        caller,
+                        owner = previous.caller,
+                        ignored,
+                        "tcp hole punch fallback names another caller's round; cancel ignored"
+                    );
+                }
+                None => {}
             }
         }
         let mode = PunchMode::negotiate(
@@ -1139,6 +1161,7 @@ where
                 ActiveRound {
                     cancel: cancel.clone(),
                     completed: completed.clone(),
+                    caller,
                 },
             );
             (
@@ -4622,6 +4645,52 @@ mod tests {
         server.stop().await;
         assert_eq!(server.responder_rounds.running(), 0);
         assert!(server.active_rounds.is_empty());
+    }
+
+    /// Integrator review G6: a fallback request's `previous_round_token`
+    /// cancels only a round that the same caller id started. Caller B (3)
+    /// naming caller A's (2) token is ignored and counted, and A's FakeTCP
+    /// round runs on; B's request goes on as its own TCP round. A itself can
+    /// still cancel the round with the token.
+    #[tokio::test(start_paused = true)]
+    async fn caller_b_cannot_cancel_caller_a_round_with_its_token() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.hold_fake_connect = true;
+        let server = test_server(host);
+        let response = server
+            .exchange_mapped_addr(from_peer(2), faketcp_request())
+            .await
+            .unwrap();
+        settle().await;
+        let fallback = TcpHolePunchRequest {
+            faketcp_version: None,
+            previous_round_token: response.round_token,
+            ..faketcp_request()
+        };
+
+        server
+            .exchange_mapped_addr(from_peer(3), fallback.clone())
+            .await
+            .unwrap();
+        assert_eq!(server.ignored_round_cancels.load(Ordering::Relaxed), 1);
+        assert_eq!(server.active_rounds.len(), 1);
+        assert!(
+            server
+                .active_rounds
+                .iter()
+                .all(|round| round.caller == 2 && !round.cancel.is_cancelled())
+        );
+        assert_eq!(server.responder_rounds.running(), 2);
+
+        server
+            .exchange_mapped_addr(from_peer(2), fallback)
+            .await
+            .unwrap();
+        assert!(server.active_rounds.is_empty());
+        assert_eq!(server.ignored_round_cancels.load(Ordering::Relaxed), 1);
+        drain_rounds(&server).await;
+        assert_eq!(server.responder_rounds.running(), 0);
     }
 
     #[tokio::test(start_paused = true)]
