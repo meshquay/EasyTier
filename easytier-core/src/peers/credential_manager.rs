@@ -909,25 +909,6 @@ impl CredentialManager {
             .find(|entry| entry.pubkey == encoded_pubkey && entry.is_active_at(now))
     }
 
-    /// The active credential issued for `pubkey`, with its groups, from the
-    /// base, managed and ephemeral sets. Revoked (removed) and expired
-    /// credentials are not returned.
-    pub fn get_trusted_credential_by_pubkey(
-        &self,
-        pubkey: &[u8],
-    ) -> Option<TrustedCredentialPubkey> {
-        let now = current_unix_timestamp();
-        let encoded = BASE64_STANDARD.encode(pubkey);
-        let state = self.state.lock().unwrap();
-        state
-            .base
-            .values()
-            .chain(state.managed.values())
-            .chain(state.ephemeral.values())
-            .find(|entry| entry.pubkey == encoded && entry.is_active_at(now))
-            .and_then(CredentialEntry::to_trusted_credential)
-    }
-
     pub fn list_credentials(&self) -> Vec<CredentialInfo> {
         let now = current_unix_timestamp();
 
