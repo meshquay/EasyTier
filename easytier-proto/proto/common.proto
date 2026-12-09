@@ -92,6 +92,9 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Experimental, opt-in; requires matching peer and host capability.
+  bool enable_faketcp_hole_punching = 48 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -263,6 +266,9 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  // Set with disable_relay_data: the node drops data it would forward.
+  // avoid_relay_data alone only asks routes to prefer other paths.
+  bool drops_relay_data = 12;
 }
 
 enum SocketType {

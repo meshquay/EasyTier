@@ -280,9 +280,24 @@ service UdpHolePunchRpc {
       returns (SendPunchPacketBothEasySymResponse);
 }
 
-message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }
+message TcpHolePunchRequest {
+  common.SocketAddr connector_mapped_addr = 1;
+  // Absent or 0: ordinary TCP. 1: experimental FakeTCP hole punching.
+  optional uint32 faketcp_version = 2;
+  // For version-0 fallback: cancel and drain the previous experimental round.
+  optional bytes previous_round_token = 3;
+  // FakeTCP only: the connector sprays SYNs from its mapped port toward the responder's address,
+  // so a responder behind a symmetric NAT dials from many fresh ports instead of one.
+  optional bool sweep = 4;
+}
 
-message TcpHolePunchResponse { common.SocketAddr listener_mapped_addr = 1; }
+message TcpHolePunchResponse {
+  common.SocketAddr listener_mapped_addr = 1;
+  // FakeTCP requires the same supported version in both request and response.
+  optional uint32 faketcp_version = 2;
+  // Random 128-bit handle, issued only for experimental v1 rounds.
+  optional bytes round_token = 3;
+}
 
 service TcpHolePunchRpc {
   rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);
