@@ -688,13 +688,11 @@ where
         });
         let protocol = (connectivity_mode != CoreConnectivityMode::InboundOnly).then(|| {
             protocol.unwrap_or_else(|| {
-                Arc::new(CoreClientProtocolUpgrader::new(
-                    CoreClientProtocolConfig {
-                        faketcp: peer_manager.faketcp_hole_punching_enabled()
-                            && host.supports_faketcp_hole_punch(),
-                        ..Default::default()
-                    },
-                ))
+                Arc::new(CoreClientProtocolUpgrader::new(CoreClientProtocolConfig {
+                    faketcp: peer_manager.faketcp_hole_punching_enabled()
+                        && host.supports_faketcp_hole_punch(),
+                    ..Default::default()
+                }))
             })
         });
         let manual = if let Some(protocol) = &protocol {

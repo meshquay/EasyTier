@@ -419,14 +419,12 @@ where
         if data.peer_source.faketcp_hole_punching_enabled() {
             let my_tcp_nat_type = NatType::try_from(data.stun.get_stun_info().tcp_nat_type)
                 .unwrap_or(NatType::Unknown);
-            candidates =
-                data.fallback_gate
-                    .admit(
-                        std::time::Instant::now(),
-                        my_tcp_nat_type,
-                        candidates,
-                        super::super::is_udp_only_peer,
-                    );
+            candidates = data.fallback_gate.admit(
+                std::time::Instant::now(),
+                my_tcp_nat_type,
+                candidates,
+                super::super::is_udp_only_peer,
+            );
         }
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
