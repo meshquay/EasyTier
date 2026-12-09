@@ -1152,6 +1152,12 @@ mod tests {
 
     impl End {
         fn new(local: &str, remote: &str, redundancy: stack::TxRedundancy) -> Self {
+            Self::with_fec(local, remote, redundancy, true)
+        }
+
+        /// FEC is off by default (`faketcp_fec`); the FEC tests turn it on per
+        /// socket so they never touch the process-wide switch.
+        fn with_fec(local: &str, remote: &str, redundancy: stack::TxRedundancy, fec: bool) -> Self {
             let (tun, _) = MockTun::new();
             let (mut socket, incoming) = stack::Socket::capturing(
                 tun.clone(),
@@ -1160,6 +1166,7 @@ mod tests {
                 None,
             );
             socket.set_tx_redundancy(redundancy);
+            socket.set_fec(fec);
             socket.finish_capture(90, 11, MacAddr::default());
             let socket = Arc::new(socket);
             Self {
@@ -1266,6 +1273,66 @@ mod tests {
                 assert_eq!(parse_ip_packet(raw).unwrap().3.window_len(), 0xfffe);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fec_off_advertises_no_capability_and_ignores_a_capable_peer() {
+        // The process-wide default: a punched socket created without the
+        // faketcp_fec flag.
+        let (tun, _) = MockTun::new();
+        let (socket, incoming) = stack::Socket::capturing(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            "192.0.2.1:10000".parse().unwrap(),
+            None,
+        );
+        socket.finish_capture(90, 11, MacAddr::default());
+        let socket = Arc::new(socket);
+        assert!(socket.spawn_fec_timer().is_none());
+        let end = End {
+            socket,
+            tun,
+            incoming,
+            carried: 0,
+            _timer: None,
+        };
+        end.socket.try_send(b"before").unwrap();
+        // A capable peer's datagram still arrives, but turns nothing on.
+        assert_eq!(end.hear(&envelope(b"one")), [b"one".to_vec()]);
+        end.socket.try_send(b"after").unwrap();
+        assert_eq!(
+            data_payloads(&end.tun),
+            [envelope(b"before"), envelope(b"after")]
+        );
+        for raw in end.tun.sent.lock().unwrap().iter() {
+            assert_eq!(parse_ip_packet(raw).unwrap().3.window_len(), 0xffff);
+        }
+    }
+
+    #[tokio::test]
+    async fn fec_off_sockets_keep_plain_envelopes_with_a_fec_peer() {
+        let mut a = End::with_fec(
+            "192.0.2.2:20000",
+            "192.0.2.1:10000",
+            stack::TxRedundancy::SINGLE,
+            false,
+        );
+        let mut b = End::peer();
+        a.socket.try_send(b"first").unwrap();
+        assert_eq!(b.take(&mut a, |_| false), [b"first".to_vec()]);
+        b.socket.try_send(b"reply").unwrap();
+        assert_eq!(a.take(&mut b, |_| false), [b"reply".to_vec()]);
+        a.socket.try_send(b"second").unwrap();
+        b.socket.try_send(b"again").unwrap();
+        // Neither side saw the other offer FEC, so both keep the v1 envelope.
+        assert_eq!(
+            data_payloads(&a.tun),
+            [envelope(b"first"), envelope(b"second")]
+        );
+        assert_eq!(
+            data_payloads(&b.tun),
+            [envelope(b"reply"), envelope(b"again")]
+        );
     }
 
     #[tokio::test]

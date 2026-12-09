@@ -75,10 +75,12 @@ pub(super) const REDUNDANT_WINDOW: u32 = 1024;
 const MAX_TX_COPIES: u8 = 8;
 
 /// Copies of each punch datagram this host sends, and the gap between copies.
-/// An embedding process sets it with [`set_tx_redundancy`]; otherwise
-/// `EASYTIER_FAKETCP_TX_COPIES` (1-8, default 1) and
-/// `EASYTIER_FAKETCP_TX_SPACING_MS` (0-20, default 2) set it per host, so only
-/// the side with a lossy upstream pays for the extra copies.
+/// It is per host, so only the side with a lossy upstream pays for the extra
+/// copies. An instance sets it from its `faketcp_tx_copies` and
+/// `faketcp_tx_spacing_ms` flags (see `fake_tcp::apply_flags`), an embedding
+/// process with [`set_tx_redundancy`]. Nothing reads the environment: the
+/// Giga client runs the core with environment parsing off. Until something
+/// sets it, punched sockets send a single copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TxRedundancy {
     copies: u8,
@@ -88,8 +90,8 @@ pub(super) struct TxRedundancy {
 static CONFIGURED_TX_REDUNDANCY: std::sync::Mutex<Option<TxRedundancy>> =
     std::sync::Mutex::new(None);
 
-/// Sets the redundancy of FakeTCP connections punched from now on, overriding
-/// the environment. Copies are clamped to 1-8 and the spacing to 20 ms.
+/// Sets the redundancy of FakeTCP connections punched from now on. Copies are
+/// clamped to 1-8 and the spacing to 20 ms.
 pub fn set_tx_redundancy(copies: u8, spacing: time::Duration) {
     let redundancy = TxRedundancy::clamped(copies, spacing);
     info!(?redundancy, "FakeTCP punch redundancy configured");
@@ -124,23 +126,19 @@ impl TxRedundancy {
         let configured = *CONFIGURED_TX_REDUNDANCY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        configured.unwrap_or_else(Self::from_env)
+        configured.unwrap_or(Self::SINGLE)
     }
+}
 
-    fn from_env() -> Self {
-        static CONFIG: std::sync::OnceLock<TxRedundancy> = std::sync::OnceLock::new();
-        *CONFIG.get_or_init(|| {
-            let read = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
-            let copies = read("EASYTIER_FAKETCP_TX_COPIES")
-                .unwrap_or(1)
-                .min(u64::from(MAX_TX_COPIES)) as u8;
-            let spacing_ms = read("EASYTIER_FAKETCP_TX_SPACING_MS").unwrap_or(2);
-            let redundancy = Self::clamped(copies, time::Duration::from_millis(spacing_ms));
-            if redundancy != Self::SINGLE {
-                info!(?redundancy, "FakeTCP punch datagrams are sent redundantly");
-            }
-            redundancy
-        })
+/// Whether punched FakeTCP sockets created from now on offer FEC (advertise
+/// [`fec::CAPABLE_WINDOW`]) and use it with a peer that offers it. Off unless
+/// an instance's `faketcp_fec` flag turns it on.
+static FEC_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Turns FEC on or off for FakeTCP connections punched from now on.
+pub fn set_fec_enabled(enabled: bool) {
+    if FEC_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        info!(enabled, "FakeTCP punch FEC configured");
     }
 }
 
@@ -338,6 +336,10 @@ pub struct Socket {
     last_ack: AtomicU32,
     state: AtomicCell<State>,
     captured_handshake: bool,
+    /// A captured socket created while FEC was on: it advertises
+    /// [`fec::CAPABLE_WINDOW`] and honours the peer's. Otherwise the window is
+    /// 0xffff and a capable peer is treated like one that is not.
+    fec_enabled: bool,
     /// Datagrams split out of a coalesced segment, returned one per recv.
     pending: std::sync::Mutex<std::collections::VecDeque<Bytes>>,
     tx_redundancy: TxRedundancy,
@@ -388,6 +390,7 @@ impl Socket {
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
                 state: AtomicCell::new(state),
                 captured_handshake: state == State::Capturing,
+                fec_enabled: state == State::Capturing && FEC_ENABLED.load(Ordering::Relaxed),
                 pending: Default::default(),
                 tx_redundancy: if state == State::Capturing {
                     TxRedundancy::current()
@@ -437,6 +440,11 @@ impl Socket {
         self.tx_redundancy = redundancy;
     }
 
+    #[cfg(test)]
+    pub(super) fn set_fec(&mut self, enabled: bool) {
+        self.fec_enabled = enabled && self.captured_handshake;
+    }
+
     pub(super) fn finish_capture(&self, seq: u32, ack: u32, remote_mac: MacAddr) {
         self.seq.store(seq, Ordering::Relaxed);
         self.ack.store(ack, Ordering::Relaxed);
@@ -457,7 +465,7 @@ impl Socket {
             self.seq.load(Ordering::Relaxed),
             ack,
             flags,
-            if self.captured_handshake {
+            if self.fec_enabled {
                 fec::CAPABLE_WINDOW
             } else {
                 0xffff
@@ -563,7 +571,7 @@ impl Socket {
     /// Starts the task that sends parity on time and logs the FEC counters.
     /// It holds the socket weakly and ends with it.
     pub(super) fn spawn_fec_timer(self: &Arc<Self>) -> Option<AbortOnDropHandle<()>> {
-        if !self.captured_handshake {
+        if !self.fec_enabled {
             return None;
         }
         let socket = Arc::downgrade(self);
@@ -740,7 +748,10 @@ impl Socket {
                         // A bare ACK can also come from the peer's kernel,
                         // whose window says nothing about FakeTCP; payload
                         // comes from FakeTCP alone.
-                        if !data.is_empty() && tcp_packet.window_len() == fec::CAPABLE_WINDOW {
+                        if self.fec_enabled
+                            && !data.is_empty()
+                            && tcp_packet.window_len() == fec::CAPABLE_WINDOW
+                        {
                             self.peer_fec.store(true, Ordering::Relaxed);
                         }
                         let fec = self.peer_fec.load(Ordering::Relaxed);

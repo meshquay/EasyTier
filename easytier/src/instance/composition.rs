@@ -65,6 +65,16 @@ pub(super) fn compose_native_core_instance(
         &normalized,
         &host_config,
     ));
+    // FEC, transmit copies and the pacer act only on punched FakeTCP
+    // connections, and they are process-wide: only an instance that punches
+    // FakeTCP sets them.
+    #[cfg(feature = "faketcp")]
+    {
+        let flags = global_ctx.get_flags();
+        if flags.enable_faketcp_hole_punching {
+            crate::socket::fake_tcp::apply_flags(&flags);
+        }
+    }
     let runtime_host = NativeInstanceRuntimeHost::new_with_executor(
         global_ctx.clone(),
         #[cfg(feature = "tun")]

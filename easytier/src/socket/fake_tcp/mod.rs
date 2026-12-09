@@ -8,6 +8,41 @@ mod stack;
 
 pub use self::stack::set_tx_redundancy;
 
+/// The process-wide FakeTCP settings an instance's flags select. FEC, the
+/// transmit copies and the pacer apply to connections created after they are
+/// set; with several instances in one process the last one started wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FakeTcpSettings {
+    pub fec: bool,
+    pub pacer: bool,
+    pub tx_copies: u8,
+    pub tx_spacing: std::time::Duration,
+}
+
+impl FakeTcpSettings {
+    pub(crate) fn from_flags(flags: &crate::proto::common::Flags) -> Self {
+        Self {
+            fec: flags.faketcp_fec,
+            pacer: flags.faketcp_pacer,
+            // set_tx_redundancy clamps both to the supported range.
+            tx_copies: flags.faketcp_tx_copies.min(u32::from(u8::MAX)) as u8,
+            tx_spacing: std::time::Duration::from_millis(u64::from(flags.faketcp_tx_spacing_ms)),
+        }
+    }
+
+    pub(crate) fn apply(self) {
+        stack::set_fec_enabled(self.fec);
+        stack::set_tx_redundancy(self.tx_copies, self.tx_spacing);
+        easytier_core::tunnel::pacer::set_pacing_enabled(self.pacer);
+    }
+}
+
+/// Applies an instance's FakeTCP flags to this process. Nothing here reads the
+/// environment.
+pub(crate) fn apply_flags(flags: &crate::proto::common::Flags) {
+    FakeTcpSettings::from_flags(flags).apply();
+}
+
 use bytes::BytesMut;
 use network_interface::NetworkInterfaceConfig;
 use std::{
@@ -523,9 +558,63 @@ pub(crate) async fn connect_socket(
 #[cfg(test)]
 mod tests {
     use easytier_core::socket::SocketListener;
+
+    use crate::{
+        common::config::{ConfigLoader as _, TomlConfigLoader},
+        proto::common::Flags,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn faketcp_settings_default_to_this_release() {
+        let flags = Flags::defaults();
+        assert!(!flags.enable_faketcp_hole_punching);
+        assert!(!flags.faketcp_spray);
+        assert!(!flags.faketcp_sweep);
+        assert_eq!(flags.faketcp_spray_ttl, 0);
+        assert_eq!(
+            FakeTcpSettings::from_flags(&flags),
+            FakeTcpSettings {
+                fec: false,
+                pacer: false,
+                tx_copies: 2,
+                tx_spacing: std::time::Duration::from_millis(2),
+            }
+        );
+    }
+
+    #[test]
+    fn faketcp_settings_come_from_the_toml_flags() {
+        let config = TomlConfigLoader::new_from_str(
+            "[flags]
+             enable_faketcp_hole_punching = true
+             faketcp_fec = true
+             faketcp_pacer = true
+             faketcp_spray = true
+             faketcp_sweep = true
+             faketcp_spray_ttl = 6
+             faketcp_tx_copies = 300
+             faketcp_tx_spacing_ms = 7
+",
+        )
+        .unwrap();
+        let flags = config.get_flags();
+        assert!(flags.enable_faketcp_hole_punching);
+        assert!(flags.faketcp_spray && flags.faketcp_sweep);
+        assert_eq!(flags.faketcp_spray_ttl, 6);
+        assert_eq!(
+            FakeTcpSettings::from_flags(&flags),
+            FakeTcpSettings {
+                fec: true,
+                pacer: true,
+                // Saturates here; set_tx_redundancy clamps it to 8.
+                tx_copies: u8::MAX,
+                tx_spacing: std::time::Duration::from_millis(7),
+            }
+        );
+    }
 
     #[tokio::test]
     async fn faketcp_socket_pingpong() {
