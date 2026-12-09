@@ -30,6 +30,7 @@ use crate::foundation::time::{Duration, timeout};
 
 use super::{
     fec::{PeerConnFec, PeerConnFecIo},
+    interop::wire_encryption_algorithm,
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
     peer_session::{PeerSession, PeerSessionAction},
@@ -413,7 +414,8 @@ impl PeerConn {
         };
 
         let conn_id = PeerConnId::new_v4();
-        let my_encrypt_algo = flags.encryption_algorithm;
+        // 2.6.3 peers understand only canonical algorithm names.
+        let my_encrypt_algo = wire_encryption_algorithm(&flags.encryption_algorithm);
 
         PeerConn {
             conn_id,
@@ -508,6 +510,15 @@ impl PeerConn {
     /// from the start.
     pub fn carries_data(&self) -> bool {
         !self.is_hole_punched() || self.latency_stats.get_latency_us::<u32>() > 0
+    }
+
+    /// The features the remote advertised in its handshake; 2.6.3 peers
+    /// advertise none.
+    pub(crate) fn remote_features(&self) -> &[String] {
+        self.info
+            .as_ref()
+            .map(|info| info.features.as_slice())
+            .unwrap_or_default()
     }
 
     fn max_ping_interval(&self) -> Duration {
@@ -1136,7 +1147,7 @@ impl PeerConn {
             (2, None)
         };
 
-        let algo = self.context.flags().encryption_algorithm.clone();
+        let algo = wire_encryption_algorithm(&self.context.flags().encryption_algorithm);
         let UpsertResponderSessionReturn {
             session,
             action,
@@ -1491,6 +1502,7 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        pingpong.hole_punched = self.is_hole_punched();
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;

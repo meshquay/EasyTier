@@ -8,6 +8,7 @@ use anyhow::anyhow;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 
+use super::interop::{peer_announced_encryption_algorithm, wire_encryption_algorithm};
 use crate::peers::util::shrink_dashmap;
 use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
 use crate::{config::PeerId, packet::ZCPacket};
@@ -122,6 +123,8 @@ impl PeerSessionStore {
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Result<UpsertResponderSessionReturn, anyhow::Error> {
         tracing::event!(tracing::Level::INFO, ?key, "upsert_responder_session");
+        let send_algorithm = wire_encryption_algorithm(&send_algorithm);
+        let recv_algorithm = peer_announced_encryption_algorithm(&recv_algorithm);
         let existing = self
             .sessions
             .get(key)
@@ -195,6 +198,8 @@ impl PeerSessionStore {
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Result<Arc<PeerSession>, anyhow::Error> {
         tracing::event!(tracing::Level::INFO, "apply_initiator_action {:?}", key);
+        let send_algorithm = wire_encryption_algorithm(&send_algorithm);
+        let recv_algorithm = peer_announced_encryption_algorithm(&recv_algorithm);
         match action {
             PeerSessionAction::Join => {
                 let Some(session) = self.get(key) else {

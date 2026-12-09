@@ -13,6 +13,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         conn::{
+            interop::{guard_relay_handshake_for_next_hop, wire_encryption_algorithm},
             peer_map::PeerMap,
             peer_session::{PeerSession, PeerSessionAction, PeerSessionStore, SessionKey},
         },
@@ -90,7 +91,7 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
 
     async fn send_msg_to_next_hop(
         &self,
-        msg: ZCPacket,
+        mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
@@ -99,6 +100,20 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
                 "next hop not found in route for peer {dst_peer_id:?}"
             ))));
         };
+        // A next hop that is not a direct peer (foreign network) is treated as
+        // 2.6.3, because its handshake features are unknown here.
+        let next_hop_is_legacy = || {
+            self.peer_map
+                .get_peer_by_id(next_hop)
+                .is_none_or(|peer| peer.is_legacy_263())
+        };
+        if guard_relay_handshake_for_next_hop(&mut msg, dst_peer_id, next_hop, next_hop_is_legacy) {
+            tracing::debug!(
+                ?dst_peer_id,
+                ?next_hop,
+                "cleared latency-first on a relay handshake for a 2.6.3 next hop"
+            );
+        }
         if self.peer_map.has_peer(next_hop) {
             self.peer_map.send_msg_directly(msg, next_hop).await
         } else if let Some(foreign_network_client) = &self.foreign_network_client {
@@ -411,7 +426,9 @@ impl RelayPeerMap {
             version: RELAY_NOISE_VERSION,
             a_session_generation,
             a_conn_id: Some(a_conn_id.into()),
-            client_encryption_algorithm: self.context.flags().encryption_algorithm,
+            client_encryption_algorithm: wire_encryption_algorithm(
+                &self.context.flags().encryption_algorithm,
+            ),
         };
         let payload = msg1_pb.encode_to_vec();
         let mut out = vec![0u8; 4096];
@@ -641,7 +658,7 @@ impl RelayPeerMap {
         }
 
         let server_network_name = self.context.network_name();
-        let algo = self.context.flags().encryption_algorithm;
+        let algo = wire_encryption_algorithm(&self.context.flags().encryption_algorithm);
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
         let upsert = self
             .peer_session_store

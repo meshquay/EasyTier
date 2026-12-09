@@ -42,6 +42,11 @@ impl PeerConnLiveness {
         self.set_enabled(features.iter().any(|feature| feature == FEATURE));
     }
 
+    /// False for peers that did not advertise the feature, such as 2.6.3.
+    pub(super) fn is_enabled(&self) -> bool {
+        self.inner.enabled.load(Ordering::Acquire)
+    }
+
     pub(super) fn start_probe(&self) -> Option<u8> {
         if !self.inner.enabled.load(Ordering::Acquire) {
             return None;

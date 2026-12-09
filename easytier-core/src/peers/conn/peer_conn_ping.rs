@@ -129,6 +129,9 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
+    /// A hole-punched link carries data only after its first Pong
+    /// (`PeerConn::carries_data`).
+    pub(super) hole_punched: bool,
     my_peer_id: PeerId,
     peer_id: PeerId,
     sink: MpscTunnelSender,
@@ -169,6 +172,7 @@ impl PeerConnPinger {
         Self {
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
+            hole_punched: false,
             peer_id,
             sink,
             latency_stats,
@@ -286,6 +290,7 @@ impl PeerConnPinger {
 
         let mut req_seq = 0u32;
         let mut confirmed = false;
+        let mut last_rx_packets = self.throughput_stats.rx_packets();
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -322,6 +327,26 @@ impl PeerConnPinger {
                 loss_rate_stats_1.record_latency(1);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
             }
+
+            // A peer without liveness echo (2.6.3) cannot prove reachability
+            // through data traffic, so Pongs delayed behind a busy link would
+            // close a working connection. Keep 2.6.3's own rule for such peers:
+            // ingress on this connection since the last round resets the
+            // counter. A one-way failure is still detected by the side that
+            // receives nothing.
+            //
+            // The rule applies only once the connection carries data. A punched
+            // link carries none before its first Pong, and ingress cannot prove
+            // that our packets reach the peer, so until then it keeps the strict
+            // count: a one-way punched link is closed and can be punched again
+            // instead of waiting unconfirmed for good.
+            let current_rx_packets = self.throughput_stats.rx_packets();
+            let carries_data = !self.hole_punched || confirmed;
+            if !self.liveness.is_enabled() && carries_data && current_rx_packets != last_rx_packets
+            {
+                loss_counter.store(0, Ordering::Relaxed);
+            }
+            last_rx_packets = current_rx_packets;
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
 
@@ -489,25 +514,49 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn ingress_traffic_does_not_mask_failed_round_trips() {
-        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+    /// Run the pinger while unrelated ingress keeps arriving. The peer answers
+    /// only the first Ping when `answer_first_ping`, and none otherwise.
+    /// Returns whether the pinger gave up within 12 s, and the latency it
+    /// recorded, which `PeerConn::carries_data` reads.
+    async fn ping_with_ingress(
+        liveness: PeerConnLiveness,
+        hole_punched: bool,
+        answer_first_ping: bool,
+    ) -> (bool, Arc<WindowLatency>) {
+        let (local_tunnel, remote_tunnel) = create_ring_tunnel_pair();
         let tunnel = MpscTunnel::new(local_tunnel, None);
         let (ctrl_sender, _) = broadcast::channel(16);
         let throughput = Arc::new(Throughput::new());
+        let latency = Arc::new(WindowLatency::new(15));
         let mut pinger = PeerConnPinger::new(
             1,
             2,
             tunnel.get_sink(),
-            ctrl_sender,
-            Arc::new(WindowLatency::new(15)),
+            ctrl_sender.clone(),
+            latency.clone(),
             Arc::new(AtomicU32::new(0)),
             throughput.clone(),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
-            PeerConnLiveness::new(),
+            liveness,
             Duration::from_secs(32),
         );
+        pinger.hole_punched = hole_punched;
+
+        let (mut remote_stream, remote_sink) = remote_tunnel.split();
+        let remote = tokio::spawn(async move {
+            let _remote_sink = remote_sink;
+            let mut answered = !answer_first_ping;
+            while let Some(Ok(packet)) = remote_stream.next().await {
+                let is_ping =
+                    packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8;
+                if is_ping && !answered {
+                    answered = true;
+                    // The pinger matches only the sequence number the Ping carries.
+                    let _ = ctrl_sender.send(packet);
+                }
+            }
+        });
 
         let ingress = tokio::spawn(async move {
             loop {
@@ -518,10 +567,64 @@ mod tests {
 
         let result = timeout(Duration::from_secs(12), pinger.pingpong()).await;
         ingress.abort();
+        remote.abort();
+        (result.is_ok(), latency)
+    }
 
+    /// Run the pinger against a peer that never answers while unrelated
+    /// ingress keeps arriving; true when the pinger gave up within 12 s.
+    async fn pinger_gives_up_despite_ingress(liveness: PeerConnLiveness) -> bool {
+        ping_with_ingress(liveness, false, false).await.0
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_traffic_does_not_mask_failed_round_trips() {
+        // A 2.7 peer advertises liveness echo, so only a matching Pong or
+        // echo counts as proof of a round trip.
+        let liveness = PeerConnLiveness::new();
+        liveness.set_enabled(true);
         assert!(
-            result.is_ok(),
+            pinger_gives_up_despite_ingress(liveness).await,
             "unrelated ingress traffic kept a failed round-trip alive"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_traffic_keeps_a_263_peer_alive() {
+        // A 2.6.3 peer advertises no liveness echo. As between two 2.6.3
+        // nodes, ingress on the connection keeps it open while Pongs are late.
+        assert!(
+            !pinger_gives_up_despite_ingress(PeerConnLiveness::new()).await,
+            "a busy 2.6.3 connection was closed because its Pongs were late"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_does_not_hold_an_unconfirmed_punched_263_link() {
+        // A punched link carries data only after its first Pong. Ingress from a
+        // 2.6.3 peer proves only that its packets reach us, so until that Pong
+        // the link keeps the strict count and is closed, never carrying data.
+        let (gave_up, latency) = ping_with_ingress(PeerConnLiveness::new(), true, false).await;
+        assert!(gave_up, "ingress held an unconfirmed punched link open");
+        assert_eq!(
+            latency.get_latency_us::<u32>(),
+            0,
+            "an unconfirmed punched link would carry data"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_keeps_a_confirmed_punched_263_link() {
+        // After its first Pong a punched link carries data, and the 2.6.3 rule
+        // applies as on any other connection to that peer.
+        let (gave_up, latency) = ping_with_ingress(PeerConnLiveness::new(), true, true).await;
+        assert!(
+            latency.get_latency_us::<u32>() > 0,
+            "the first Pong was not seen"
+        );
+        assert!(
+            !gave_up,
+            "a confirmed punched link to a busy 2.6.3 peer was closed because its Pongs were late"
         );
     }
 
