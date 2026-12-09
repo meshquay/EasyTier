@@ -1411,6 +1411,28 @@ mod compatibility_tests {
     use base64::{Engine as _, prelude::BASE64_STANDARD};
 
     #[test]
+    fn faketcp_hole_punching_defaults_off_and_parses_explicit_values() {
+        assert!(!Flags::defaults().enable_faketcp_hole_punching);
+        let old =
+            TomlConfigLoader::new_from_str("[flags]\ndisable_tcp_hole_punching = false").unwrap();
+        assert!(!old.get_flags().enable_faketcp_hole_punching);
+        for enabled in [false, true] {
+            let config = TomlConfigLoader::new_from_str(&format!(
+                "[flags]\nenable_faketcp_hole_punching = {enabled}"
+            ))
+            .unwrap();
+            assert_eq!(config.get_flags().enable_faketcp_hole_punching, enabled);
+            #[cfg(feature = "config-write")]
+            {
+                let dumped = config.dump();
+                let restored = TomlConfigLoader::new_from_str(&dumped).unwrap();
+                assert_eq!(restored.get_flags().enable_faketcp_hole_punching, enabled);
+                assert_eq!(restored.get_flags().default_protocol, "tcp");
+            }
+        }
+    }
+
+    #[test]
     fn socket_mark_config_file_roundtrip_none_some_and_zero() {
         // Omitting the flag leaves socket_mark unset (None) -> SO_MARK untouched.
         let cfg = TomlConfigLoader::new_from_str(
