@@ -1619,6 +1619,11 @@ impl PeerManagerCore {
         self.context.is_ip_local_virtual_ip(ip)
     }
 
+    /// This node's virtual IPv4 address and network.
+    pub(crate) fn virtual_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+        self.context.ipv4()
+    }
+
     pub fn get_foreign_network_client(&self) -> Arc<ForeignNetworkClient> {
         self.foreign_network_client.clone()
     }
