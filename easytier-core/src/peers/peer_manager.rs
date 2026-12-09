@@ -521,8 +521,67 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
     }
 }
 
+/// How long the shared packet router waits for room in a full host packet
+/// queue before it drops the packet.
+const HOST_PACKET_QUEUE_WAIT: Duration = Duration::from_millis(10);
+
 struct NicPacketProcessor {
     nic_channel: HostPacketSender,
+    /// Set when the host took nothing during a whole wait; packets are then
+    /// dropped without waiting until the host takes one again.
+    host_stalled: AtomicBool,
+}
+
+impl NicPacketProcessor {
+    fn new(nic_channel: HostPacketSender) -> Self {
+        Self {
+            nic_channel,
+            host_stalled: AtomicBool::new(false),
+        }
+    }
+
+    async fn send_to_host(&self, packet: HostPacket) {
+        let packet = match self.nic_channel.try_send(packet) {
+            Ok(()) => {
+                if self.host_stalled.load(Ordering::Relaxed) {
+                    self.host_stalled.store(false, Ordering::Relaxed);
+                }
+                return;
+            }
+            Err(mpsc::error::TrySendError::Full(packet))
+                if !self.host_stalled.load(Ordering::Relaxed) =>
+            {
+                packet
+            }
+            Err(error) => {
+                tracing::trace!(
+                    ?error,
+                    "dropping packet because nic channel cannot accept it"
+                );
+                return;
+            }
+        };
+        // A full queue is usually a burst that the host writer drains within
+        // microseconds. Dropping it makes TCP inside the overlay retransmit,
+        // so wait for room. A host that takes nothing must not hold the shared
+        // router, so the wait is bounded and not repeated until the host takes
+        // a packet again.
+        match crate::foundation::time::timeout(
+            HOST_PACKET_QUEUE_WAIT,
+            self.nic_channel.send(packet),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::trace!(?error, "dropping packet because nic channel is closed");
+            }
+            Err(_) => {
+                self.host_stalled.store(true, Ordering::Relaxed);
+                tracing::trace!("dropping packet because nic channel stayed full");
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -541,15 +600,8 @@ impl PeerPacketFilter for NicPacketProcessor {
                 return PeerPacketFilterResult::Consumed;
             }
             tracing::trace!(?packet, "send packet to nic channel");
-            if let Err(error) = self
-                .nic_channel
-                .try_send(HostPacket::from_core_packet(packet))
-            {
-                tracing::trace!(
-                    ?error,
-                    "dropping packet because nic channel cannot accept it"
-                );
-            }
+            self.send_to_host(HostPacket::from_core_packet(packet))
+                .await;
             PeerPacketFilterResult::Consumed
         } else {
             PeerPacketFilterResult::Pass(packet)
@@ -773,7 +825,7 @@ async fn init_packet_process_pipeline(
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor { nic_channel })),
+        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor::new(nic_channel))),
     );
 
     // for peer rpc packet
@@ -4151,7 +4203,7 @@ mod tests {
             .send(HostPacket::copy_from_payload(b"queued"))
             .await
             .unwrap();
-        let processor = NicPacketProcessor { nic_channel };
+        let processor = NicPacketProcessor::new(nic_channel);
         let mut packet = ZCPacket::new_with_payload(b"next");
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
 
@@ -4164,6 +4216,79 @@ mod tests {
         assert!(result.is_ok(), "a full host queue blocked the peer router");
         assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
+    }
+
+    fn nic_data_packet(payload: &[u8]) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(payload);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        packet
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_host_packet_queue_waits_briefly_instead_of_dropping() {
+        let (nic_channel, mut nic_receiver) = mpsc::channel(1);
+        let processor = NicPacketProcessor::new(nic_channel);
+        assert!(matches!(
+            processor
+                .try_process_packet_from_peer(nic_data_packet(b"first"))
+                .await,
+            PeerPacketFilterResult::Consumed
+        ));
+
+        // The host takes the first packet shortly after the second arrives.
+        let consumer = tokio::spawn(async move {
+            tokio::time::sleep(HOST_PACKET_QUEUE_WAIT / 2).await;
+            let first = nic_receiver.recv().await.unwrap();
+            (first, nic_receiver)
+        });
+        processor
+            .try_process_packet_from_peer(nic_data_packet(b"second"))
+            .await;
+
+        let (first, mut nic_receiver) = consumer.await.unwrap();
+        assert_eq!(first.payload(), b"first");
+        assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"second");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_host_packet_queue_holds_the_router_once() {
+        use futures::FutureExt;
+
+        let (nic_channel, mut nic_receiver) = mpsc::channel(1);
+        let processor = NicPacketProcessor::new(nic_channel);
+        processor
+            .try_process_packet_from_peer(nic_data_packet(b"queued"))
+            .await;
+
+        // Nothing takes packets: the first one waits the bounded time and is
+        // dropped, later ones are dropped at once.
+        let start = tokio::time::Instant::now();
+        processor
+            .try_process_packet_from_peer(nic_data_packet(b"waited"))
+            .await;
+        assert!(start.elapsed() >= HOST_PACKET_QUEUE_WAIT);
+        assert!(start.elapsed() < HOST_PACKET_QUEUE_WAIT * 2);
+        for _ in 0..3 {
+            assert!(
+                processor
+                    .try_process_packet_from_peer(nic_data_packet(b"dropped"))
+                    .now_or_never()
+                    .is_some(),
+                "a stalled host held the router again"
+            );
+        }
+
+        // Once the host takes packets again, a full queue is waited for again.
+        assert_eq!(nic_receiver.recv().await.unwrap().payload(), b"queued");
+        processor
+            .try_process_packet_from_peer(nic_data_packet(b"accepted"))
+            .await;
+        let pending = processor.try_process_packet_from_peer(nic_data_packet(b"waits"));
+        tokio::pin!(pending);
+        assert!((&mut pending).now_or_never().is_none());
+        assert_eq!(nic_receiver.recv().await.unwrap().payload(), b"accepted");
+        pending.await;
+        assert_eq!(nic_receiver.recv().await.unwrap().payload(), b"waits");
     }
 
     #[test]

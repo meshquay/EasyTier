@@ -67,6 +67,10 @@ pub type PeerConnId = uuid::Uuid;
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
 
+/// How long an ordinary item waits for room in a full connection queue
+/// before it is dropped.
+const ORDINARY_QUEUE_WAIT: Duration = Duration::from_millis(10);
+
 /// The proof of client secret.
 #[derive(Debug)]
 struct SecretProof {
@@ -318,6 +322,10 @@ pub struct PeerConn {
     #[allow(dead_code)]
     tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
     sink: MpscTunnelSender,
+    /// Set when the writer took nothing from the ordinary queue during a
+    /// whole wait; ordinary items are then dropped without waiting until the
+    /// queue takes one again.
+    ordinary_queue_stalled: AtomicBool,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
@@ -431,6 +439,7 @@ impl PeerConn {
 
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
             sink,
+            ordinary_queue_stalled: AtomicBool::new(false),
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
@@ -1541,16 +1550,28 @@ impl PeerConn {
     }
 
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
-        // A slow ordinary queue must not stall a shared packet dispatcher.
-        // Drop the current item (including its whole RPC batch) on overflow.
+        // A full ordinary queue is usually a burst that the writer drains
+        // within microseconds, and dropping it makes TCP inside the overlay
+        // retransmit, so wait for room. A slow ordinary queue must not stall
+        // a shared packet dispatcher, so the wait is bounded: after a wait
+        // that ran out, drop the current item (including its whole RPC batch)
+        // without waiting until the writer takes an item again.
         let result = if is_heartbeat(&msg) {
             self.sink.send(msg).await
+        } else if self.sink.ordinary_queue_is_full()
+            && !self.ordinary_queue_stalled.load(Ordering::Relaxed)
+        {
+            match timeout(ORDINARY_QUEUE_WAIT, self.sink.send(msg)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.ordinary_queue_stalled.store(true, Ordering::Relaxed);
+                    Err(TunnelError::BufferFull)
+                }
+            }
         } else {
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.ordinary_queue_is_full() {
-                // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
-                tokio::task::yield_now().await;
+            if result.is_ok() && self.ordinary_queue_stalled.load(Ordering::Relaxed) {
+                self.ordinary_queue_stalled.store(false, Ordering::Relaxed);
             }
             result
         };
@@ -1731,11 +1752,22 @@ mod tests {
                 packet.fill_peer_manager_hdr(1, 2, kind as u8);
                 packet
             };
-            // Pre-fill without yielding to the writer, then exercise the
-            // connection's admission policy with its ordinary queue full.
+            // Pre-fill, let the writer take what fits into the transport and
+            // stall on it, then fill the ordinary queue again.
             for _ in 0..32 {
                 conn.sink.try_send(packet(PacketType::Data)).unwrap();
             }
+            tokio::task::yield_now().await;
+            while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
+            // A full queue is waited for once, for a bounded time; then the
+            // item is dropped without closing the connection.
+            let start = tokio::time::Instant::now();
+            assert!(matches!(
+                conn.send_msg(packet(PacketType::Data)).await,
+                Err(Error::Tunnel(TunnelError::BufferFull))
+            ));
+            assert!(start.elapsed() >= ORDINARY_QUEUE_WAIT, "{tunnel_type}");
+            assert!(!conn.is_closed(), "{tunnel_type}");
             let session = Arc::new(PeerSession::new(
                 2,
                 [7; 32],
@@ -1756,6 +1788,8 @@ mod tests {
                     .collect(),
             );
             drop(session);
+            // While the writer has not taken an item since, later items are
+            // dropped at once.
             for rejected in [packet(PacketType::Data), batch] {
                 assert!(matches!(
                     conn.send_msg(rejected).now_or_never(),
@@ -1794,6 +1828,54 @@ mod tests {
                     .is_none(),
                 "a full heartbeat queue must keep its waiting behavior"
             );
+            assert!(!conn.is_closed(), "{tunnel_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_ordinary_queue_waits_for_a_draining_writer() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        for tunnel_type in ["tcp", "udp"] {
+            let (local, remote) = create_ring_socket_pair(1);
+            let conn = PeerConn::new(
+                1,
+                Arc::new(NoopPeerContext::default()),
+                Box::new(RingTunnel::new(
+                    local,
+                    Some(TunnelInfo {
+                        tunnel_type: tunnel_type.to_owned(),
+                        ..Default::default()
+                    }),
+                )),
+                Arc::new(PeerSessionStore::new()),
+            );
+            let packet = |index: u32| {
+                let mut packet = ZCPacket::new_with_payload(&index.to_le_bytes());
+                packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                packet
+            };
+            // A burst fills the ordinary queue before the writer runs.
+            for index in 0..32 {
+                conn.sink.try_send(packet(index)).unwrap();
+            }
+            let (mut received, _) = RingTunnel::new(remote, None).split();
+            let reader = tokio::spawn(async move {
+                let mut indexes = Vec::new();
+                while indexes.len() < 33 {
+                    let packet = received.next().await.unwrap().unwrap();
+                    indexes.push(u32::from_le_bytes(packet.payload().try_into().unwrap()));
+                }
+                indexes
+            });
+
+            // The next item waits for the draining writer instead of being dropped.
+            conn.send_msg(packet(32)).await.unwrap();
+            let indexes = timeout(Duration::from_secs(5), reader)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexes, (0..33).collect::<Vec<_>>(), "{tunnel_type}");
             assert!(!conn.is_closed(), "{tunnel_type}");
         }
     }
