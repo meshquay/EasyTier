@@ -573,6 +573,10 @@ pub struct ZCPacket {
     batch: Option<Box<Vec<ZCPacket>>>,
     /// A locally selected relay session; encryption is deferred to the writer.
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
+    /// Giga: local metadata, never serialized. Set by the peer packet router
+    /// on a packet delivered to this node: the peer the secure-mode transport
+    /// proved sent it, or `None`. The RPC server hands it to the handler.
+    pub(crate) authenticated_sender: Option<u32>,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -663,6 +667,7 @@ impl ZCPacket {
             flow_key: None,
             batch: None,
             peer_session: None,
+            authenticated_sender: None,
         }
     }
 
@@ -673,6 +678,7 @@ impl ZCPacket {
             flow_key: None,
             batch: None,
             peer_session: None,
+            authenticated_sender: None,
         }
     }
 
@@ -909,6 +915,7 @@ impl ZCPacket {
             packet.flow_key = self.flow_key;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
+            packet.authenticated_sender = self.authenticated_sender;
             return packet;
         }
 

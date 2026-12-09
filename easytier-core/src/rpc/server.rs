@@ -44,6 +44,12 @@ use super::{
 struct PacketMergerKey {
     from_peer_id: crate::config::PeerId,
     transaction_id: i64,
+    /// Giga (ft3d): who sent the fragment, as far as the transport tells: the
+    /// authenticated sender, and the packet header's sender. Fragments from
+    /// different senders never complete each other's request, whatever
+    /// body ids they carry.
+    authenticated_sender: Option<crate::config::PeerId>,
+    header_from_peer_id: Option<crate::config::PeerId>,
 }
 
 pub struct Server {
@@ -155,6 +161,10 @@ impl Server {
                     }
                     Ok(packet) => packet,
                 };
+                let authenticated_sender = packet.authenticated_sender;
+                let header_from_peer_id = packet
+                    .peer_manager_header()
+                    .map(|header| header.from_peer_id.get());
                 let packet = match common::RpcPacket::decode(packet.payload()) {
                     Err(err) => {
                         tracing::error!(?err, "Failed to decode packet");
@@ -171,6 +181,8 @@ impl Server {
                 let key = PacketMergerKey {
                     from_peer_id: packet.from_peer,
                     transaction_id: packet.transaction_id,
+                    authenticated_sender,
+                    header_from_peer_id,
                 };
 
                 tracing::trace!(?key, ?packet, "Received request packet");
@@ -191,6 +203,7 @@ impl Server {
                         handler_tasks.spawn(Self::handle_rpc(
                             mpsc.get_sink(),
                             packet,
+                            authenticated_sender,
                             reg.clone(),
                             tunnel_info.clone(),
                             metrics.clone(),
@@ -217,6 +230,7 @@ impl Server {
 
     async fn handle_rpc_request(
         packet: RpcPacket,
+        authenticated_sender: Option<crate::config::PeerId>,
         descriptor: common::RpcDescriptor,
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
@@ -240,6 +254,7 @@ impl Server {
             tunnel_info,
             from_peer_id,
             to_peer_id,
+            authenticated_sender,
         )
         .await
     }
@@ -247,6 +262,7 @@ impl Server {
     async fn handle_rpc(
         sender: MpscTunnelSender,
         packet: RpcPacket,
+        authenticated_sender: Option<crate::config::PeerId>,
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
         metrics: Option<ArcRpcMetrics>,
@@ -276,7 +292,9 @@ impl Server {
         let now = std::time::Instant::now();
 
         let compression_info = packet.compression_info;
-        let resp_bytes = Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info).await;
+        let resp_bytes =
+            Self::handle_rpc_request(packet, authenticated_sender, desc.clone(), reg, tunnel_info)
+                .await;
 
         match &resp_bytes {
             Ok(r) => {
