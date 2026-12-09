@@ -39,6 +39,9 @@ pub(crate) async fn dispatch_request(
     .await
 }
 
+// Only the management operation path calls this; `dispatch_request` builds
+// its own controller so it can add the authenticated sender.
+#[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
 pub(crate) async fn dispatch_payload(
     registry: &ServiceRegistry,
     descriptor: RpcDescriptor,
