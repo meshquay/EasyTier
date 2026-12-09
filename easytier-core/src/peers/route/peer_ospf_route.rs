@@ -4816,6 +4816,12 @@ impl Route for PeerRoute {
         self.service_impl.get_peer_groups(peer_id)
     }
 
+    fn get_credential_info_by_pubkey(&self, peer_pubkey: &[u8]) -> Option<TrustedCredentialPubkey> {
+        self.service_impl
+            .synced_route_info
+            .get_credential_info_by_pubkey(peer_pubkey)
+    }
+
     async fn refresh_acl_groups(&self) {
         if self.service_impl.refresh_acl_groups().await {
             self.session_mgr.sync_now("refresh_acl_groups");
