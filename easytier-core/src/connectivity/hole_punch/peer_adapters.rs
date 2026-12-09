@@ -161,7 +161,9 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
         // A UDP punch is FakeTCP's fallback, so a peer reached only through
-        // one is still FakeTCP's to punch.
+        // one is still FakeTCP's to punch. Only a peer that advertises FakeTCP
+        // gets this; for any other peer a UDP punch ends TCP punching, as
+        // before FakeTCP.
         let faketcp_first = PeerManagerCore::faketcp_hole_punching_enabled(self);
         self.list_route_snapshots()
             .await
@@ -174,12 +176,15 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .map(|info| info.tcp_nat_type)
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
-                feature_flag: route.feature_flag,
-                has_direct_connection: if faketcp_first {
+                // Read before `feature_flag` moves out of the route.
+                has_direct_connection: if faketcp_first
+                    && super::policy::peer_supports_faketcp_punch(route.feature_flag.as_ref())
+                {
                     peer_map.has_peer_beyond_udp_punch(route.peer_id)
                 } else {
                     peer_map.has_peer(route.peer_id)
                 },
+                feature_flag: route.feature_flag,
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()

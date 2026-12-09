@@ -289,6 +289,12 @@ message PeerFeatureFlag {
   // Set with disable_relay_data: the node drops data it would forward.
   // avoid_relay_data alone only asks routes to prefer other paths.
   bool drops_relay_data = 12;
+
+  // Giga-only, not in upstream EasyTier or StreamTier: this node punches
+  // FakeTCP and offers it to peers that set this bit too. Kept far above the
+  // upstream numbers so a later upstream field cannot collide with it. Older
+  // nodes skip the unknown field and see a peer without the capability.
+  bool supports_faketcp_punch = 1001;
 }
 
 enum SocketType {

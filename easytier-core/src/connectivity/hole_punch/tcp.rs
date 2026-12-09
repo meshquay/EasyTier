@@ -1247,22 +1247,25 @@ where
     }
 
     /// The mode this node offers the peer for a round, and whether the round sprays.
-    // TODO(WP3b): PeerFeatureFlag capability bit. Every peer is offered
-    // FakeTCP version 1 today and an older peer answers with plain TCP; WP3b
-    // offers FakeTCP only to a peer whose feature flag carries the bit.
+    /// FakeTCP is offered only to a peer that advertises `supports_faketcp_punch`;
+    /// any other peer (every client on the 2.6.3 core) gets an ordinary TCP round.
     async fn offered_round(&self, dst_peer_id: PeerId) -> (PunchMode, bool) {
-        let offered_mode = PunchMode::negotiate(
-            self.peer_source.faketcp_hole_punching_enabled(),
-            self.host.supports_faketcp_hole_punch(),
-            Some(FAKETCP_HOLE_PUNCH_VERSION),
-        );
-        let peer_symmetric = self
+        let peer = self
             .peer_source
             .candidates()
             .await
             .into_iter()
-            .find(|candidate| candidate.peer_id == dst_peer_id)
-            .is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
+            .find(|candidate| candidate.peer_id == dst_peer_id);
+        let peer_capable = peer.as_ref().is_some_and(|candidate| {
+            super::policy::peer_supports_faketcp_punch(candidate.feature_flag.as_ref())
+        });
+        let offered_mode = PunchMode::negotiate(
+            self.peer_source.faketcp_hole_punching_enabled() && peer_capable,
+            self.host.supports_faketcp_hole_punch(),
+            Some(FAKETCP_HOLE_PUNCH_VERSION),
+        );
+        let peer_symmetric =
+            peer.is_some_and(|candidate| is_symmetric_tcp_nat(candidate.tcp_nat_type));
         (
             offered_mode,
             offered_mode == PunchMode::FakeTcp
@@ -2255,7 +2258,13 @@ mod tests {
             vec![TcpPunchCandidate {
                 peer_id: 2,
                 tcp_nat_type: self.peer_nat_type,
-                feature_flag: None,
+                // A peer that answers with a FakeTCP version is a FakeTCP node and
+                // advertises the bit; `supported_version: None` emulates a node
+                // without FakeTCP (the 2.6.3 clients), which has neither.
+                feature_flag: Some(PeerFeatureFlag {
+                    supports_faketcp_punch: self.supported_version.is_some(),
+                    ..Default::default()
+                }),
                 has_direct_connection: false,
                 has_recent_traffic: true,
             }]
@@ -2824,6 +2833,46 @@ mod tests {
             );
             assert!(connect.bind.need_protect);
             assert!(connect.bind.only_v6);
+        }
+    }
+
+    #[tokio::test]
+    async fn faketcp_is_offered_only_to_a_peer_with_the_bit() {
+        // FakeTCP on and a capable host here; only the peer's bit differs.
+        for (peer_version, offered) in [(None, 0), (Some(1), FAKETCP_HOLE_PUNCH_VERSION)] {
+            let events = Events::default();
+            let data = test_connector(
+                TestHost::new(true, events.clone()),
+                true,
+                peer_version,
+                false,
+            );
+            assert_eq!(
+                data.offered_round(2).await,
+                (
+                    if offered == 0 {
+                        PunchMode::Tcp
+                    } else {
+                        PunchMode::FakeTcp
+                    },
+                    false
+                )
+            );
+            data.do_punch_as_initiator(2).await.unwrap();
+            let events = events.lock().unwrap();
+            let offers: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Exchange(input) => Some(input.faketcp_version),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(offers, [Some(offered)], "{peer_version:?}");
+            let fake_connect = events.iter().any(|event| {
+                matches!(event, Event::Connect(options)
+                    if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
+            });
+            assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
         }
     }
 

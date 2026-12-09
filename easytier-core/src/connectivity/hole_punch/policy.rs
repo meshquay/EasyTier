@@ -63,6 +63,13 @@ pub fn should_background_p2p_with_peer(
     ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
 }
 
+/// Giga: the peer advertises FakeTCP punching (`supports_faketcp_punch`). A
+/// peer without the bit, such as every client on the 2.6.3 core, gets the
+/// punching it had before FakeTCP: UDP at once and ordinary TCP.
+pub fn peer_supports_faketcp_punch(feature_flag: Option<&PeerFeatureFlag>) -> bool {
+    feature_flag.is_some_and(|flag| flag.supports_faketcp_punch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +215,18 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn faketcp_punch_needs_the_peer_bit() {
+        let capable = PeerFeatureFlag {
+            supports_faketcp_punch: true,
+            ..Default::default()
+        };
+        assert!(peer_supports_faketcp_punch(Some(&capable)));
+        assert!(!peer_supports_faketcp_punch(Some(
+            &PeerFeatureFlag::default()
+        )));
+        assert!(!peer_supports_faketcp_punch(None));
     }
 }

@@ -145,8 +145,7 @@ impl PeerRuntimeSnapshot {
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
             drops_relay_data: flags.disable_relay_data,
-            // TODO(WP3b): advertise the FakeTCP punch capability bit here
-            // (with enable_faketcp_hole_punching and a capable host).
+            supports_faketcp_punch: advertises_faketcp_punch(&flags),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -201,6 +200,15 @@ impl PeerRuntimeSnapshot {
     fn traffic_limits(&self) -> PeerTrafficLimits {
         PeerTrafficLimits::from_portable(&self.runtime, &self.flags)
     }
+}
+
+/// Giga: whether this node advertises FakeTCP punching to its peers
+/// (`PeerFeatureFlag::supports_faketcp_punch`). FakeTCP rounds run inside TCP
+/// hole punching, so the bit needs both switches. Peers then offer FakeTCP
+/// rounds only to a node with the bit, and hold UDP punching back only between
+/// two such nodes.
+pub(crate) fn advertises_faketcp_punch(flags: &Flags) -> bool {
+    flags.enable_faketcp_hole_punching && !flags.disable_tcp_hole_punching
 }
 
 fn peer_acl_groups(acl: Option<&Acl>) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupIdentity>) {
@@ -848,6 +856,7 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.drops_relay_data = snapshot.flags.disable_relay_data;
+        flags.supports_faketcp_punch = advertises_faketcp_punch(&snapshot.flags);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags
     }
@@ -1371,6 +1380,50 @@ pub(crate) mod tests {
 
         config.update_peer(Arc::new(submitted_snapshot("after", false)));
         assert!(!context.feature_flags().avoid_relay_data);
+    }
+
+    #[test]
+    fn faketcp_punch_bit_needs_faketcp_and_tcp_hole_punching() {
+        let cases = [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+        ];
+        for (faketcp, tcp_punch_disabled, expected) in cases {
+            let mut flags = Flags::defaults();
+            flags.enable_faketcp_hole_punching = faketcp;
+            flags.disable_tcp_hole_punching = tcp_punch_disabled;
+
+            let snapshot =
+                PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
+            assert_eq!(
+                snapshot.runtime.feature_flags.supports_faketcp_punch, expected,
+                "{faketcp} {tcp_punch_disabled}"
+            );
+
+            // The live context reads the submitted flags, whatever the
+            // snapshot's stored feature flags say.
+            let context = CorePeerContext::new(
+                submitted_config(PeerRuntimeSnapshot::new(
+                    PeerRuntimeSnapshot::default().runtime,
+                    flags,
+                )),
+                Arc::new(()),
+                test_core_context_adapters(Arc::new(())),
+            );
+            assert_eq!(
+                context.feature_flags().supports_faketcp_punch,
+                expected,
+                "{faketcp} {tcp_punch_disabled}"
+            );
+        }
+        assert!(
+            !PeerRuntimeSnapshot::from_host_input(host_snapshot_input(Flags::defaults(), None))
+                .runtime
+                .feature_flags
+                .supports_faketcp_punch
+        );
     }
 
     #[tokio::test]
