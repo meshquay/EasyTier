@@ -134,11 +134,16 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     /// check_direct_tcp_entitlement`).
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool;
 
-    /// Giga (ft3d): whether `peer_id`'s route info advertises FakeTCP
-    /// punching (`RoutePeerInfo::supports_faketcp_punch`). A 2.6.3 node never
-    /// does, so a forged request it forwards sealed under its own id gets no
-    /// FakeTCP round. A member cannot forge another node's route info.
-    async fn faketcp_punch_advertised(&self, peer_id: PeerId) -> bool;
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`), for example for a
+    /// responder checking its caller. By default the peer's candidate entry
+    /// answers, so a peer missing from `candidates` reads false.
+    async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        self.candidates()
+            .await
+            .iter()
+            .any(|candidate| candidate.peer_id == peer_id && candidate.supports_faketcp_punch)
+    }
 
     fn rpc_stub(
         &self,
@@ -1069,7 +1074,7 @@ where
             "the transport did not authenticate the caller"
         } else {
             let advertised = match self.peer_source.upgrade() {
-                Some(peer_source) => peer_source.faketcp_punch_advertised(caller.id).await,
+                Some(peer_source) => peer_source.peer_supports_faketcp_punch(caller.id).await,
                 None => false,
             };
             if advertised {
@@ -2481,9 +2486,6 @@ mod tests {
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             true
         }
-        async fn faketcp_punch_advertised(&self, _: PeerId) -> bool {
-            true
-        }
         fn rpc_stub(
             &self,
             _: PeerId,
@@ -3107,6 +3109,13 @@ mod tests {
                     if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
             });
             assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
+
+            // The by-id accessor reads the same bit; an unlisted peer has none.
+            assert_eq!(
+                data.peer_source.peer_supports_faketcp_punch(2).await,
+                offered != 0
+            );
+            assert!(!data.peer_source.peer_supports_faketcp_punch(3).await);
         }
     }
 
@@ -3369,7 +3378,7 @@ mod tests {
             self.entitled.contains(&peer_id)
         }
 
-        async fn faketcp_punch_advertised(&self, peer_id: PeerId) -> bool {
+        async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
             !self.no_faketcp_advert.contains(&peer_id)
         }
 
@@ -3536,6 +3545,7 @@ mod tests {
             peer_id,
             tcp_nat_type: NatType::PortRestricted,
             feature_flag: None,
+            supports_faketcp_punch: false,
             has_direct_connection: false,
             has_recent_traffic: true,
         };
@@ -3579,9 +3589,6 @@ mod tests {
         }
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             self.entitled.load(Ordering::Relaxed)
-        }
-        async fn faketcp_punch_advertised(&self, _: PeerId) -> bool {
-            true
         }
         fn rpc_stub(
             &self,
@@ -3897,33 +3904,45 @@ mod tests {
     /// info. Peer B runs with default flags, so its route info (which A has)
     /// lacks `supports_faketcp_punch`, as a 2.6.3 node's does. A request that
     /// arrives authenticated as B and names B, as one a 2.6.3 B launders for
-    /// a member, gets a plain TCP round from a responder backed by A.
+    /// a member, gets a plain TCP round from a responder backed by A. Peer C
+    /// runs with FakeTCP punching on, so the same request from C gets a
+    /// FakeTCP round.
     #[tokio::test]
     async fn responder_reads_the_faketcp_bit_from_the_callers_route_info() {
         use crate::peers::{
             PeerConnectionOrigin,
-            peer_manager::direct_tcp_entitlement_tests::{connect, start_admin, wait_until},
+            peer_manager::direct_tcp_entitlement_tests::{
+                connect, start_admin, start_faketcp_admin, wait_until,
+            },
         };
 
         let a = start_admin(65).await;
         let b = start_admin(66).await;
-        let (linked, _) = connect(
-            &a,
-            PeerConnectionOrigin::Manual,
-            &b,
-            PeerConnectionOrigin::Listener,
-            "udp",
-        )
-        .await;
-        linked.unwrap();
+        let c = start_faketcp_admin(67).await;
+        for peer in [&b, &c] {
+            let (linked, _) = connect(
+                &a,
+                PeerConnectionOrigin::Manual,
+                peer,
+                PeerConnectionOrigin::Listener,
+                "udp",
+            )
+            .await;
+            linked.unwrap();
+        }
         let b_id = b.my_peer_id();
-        wait_until("A to have B's route info", || {
+        let c_id = c.my_peer_id();
+        wait_until("A to have B's and C's route info", || {
             let a = a.clone();
-            async move { a.get_route().get_peer_info(b_id).await.is_some() }
+            async move {
+                a.get_route().get_peer_info(b_id).await.is_some()
+                    && a.peer_supports_faketcp_punch(c_id).await
+            }
         })
         .await;
         assert!(a.check_hole_punch_entitlement(b_id).await);
-        assert!(!a.peer_advertises_faketcp_punch(b_id).await);
+        assert!(a.check_hole_punch_entitlement(c_id).await);
+        assert!(!a.peer_supports_faketcp_punch(b_id).await);
 
         let events = Events::default();
         let peer_source: Weak<crate::peers::peer_manager::PeerManagerCore> = Arc::downgrade(&a);
@@ -3946,8 +3965,16 @@ mod tests {
         assert_eq!(response.faketcp_version, Some(0));
         assert!(response.round_token.is_none());
         assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 1);
+
+        let response = server
+            .exchange_mapped_addr(named_by(c_id, Some(c_id)), faketcp_request())
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(1));
+        assert!(response.round_token.is_some());
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 1);
         server.stop().await;
-        for core in [a, b] {
+        for core in [a, b, c] {
             core.clear_resources().await;
         }
     }
@@ -3965,6 +3992,8 @@ mod tests {
                 peer_id: 8,
                 tcp_nat_type: NatType::Symmetric,
                 feature_flag: None,
+                // Capable, so only the missing entitlement stops FakeTCP.
+                supports_faketcp_punch: true,
                 has_direct_connection: false,
                 has_recent_traffic: true,
             }],

@@ -1773,10 +1773,10 @@ impl PeerManagerCore {
         self.check_direct_tcp_entitlement(peer_id).await
     }
 
-    /// Giga (ft3d): whether `peer_id`'s route info advertises FakeTCP punching
-    /// (`RoutePeerInfo::supports_faketcp_punch`, ft3b3). The responder serves
-    /// a FakeTCP round only to such a caller; a 2.6.3 node never sets it.
-    pub(crate) async fn peer_advertises_faketcp_punch(&self, peer_id: PeerId) -> bool {
+    /// Giga: whether `peer_id`'s route info advertises FakeTCP punching (the
+    /// top-level `RoutePeerInfo::supports_faketcp_punch`). False for a peer
+    /// without route info.
+    pub async fn peer_supports_faketcp_punch(&self, peer_id: PeerId) -> bool {
         self.route
             .get_peer_info(peer_id)
             .await
@@ -5473,6 +5473,18 @@ pub(crate) mod direct_tcp_entitlement_tests {
 
     pub(crate) async fn start_admin(key: u8) -> Arc<PeerManagerCore> {
         start(runtime(Some("secret"), &StaticSecret::from([key; 32]))).await
+    }
+
+    /// Like `start_admin`, with FakeTCP hole punching on, so the node's route
+    /// info carries `supports_faketcp_punch`.
+    pub(crate) async fn start_faketcp_admin(key: u8) -> Arc<PeerManagerCore> {
+        let mut config =
+            PortablePeerManagerConfig::new(runtime(Some("secret"), &StaticSecret::from([key; 32])));
+        config.snapshot.flags.enable_faketcp_hole_punching = true;
+        let (sender, _receiver) = host_packet_channel();
+        let core = Arc::new(PeerManagerCore::new_portable_for_test(config, sender).unwrap());
+        core.run().await.unwrap();
+        core
     }
 
     /// Issues a credential on `admin` and starts a credential node using it.
