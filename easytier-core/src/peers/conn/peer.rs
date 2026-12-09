@@ -36,6 +36,9 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+// TODO(WP3b): FakeTCP preference over UDP. The default connection is
+// re-picked every 5 s by the lowest measured latency, and loss is ignored, so
+// a punched FakeTCP link and a UDP link to the same peer win by RTT alone.
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
