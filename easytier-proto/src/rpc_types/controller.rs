@@ -32,6 +32,19 @@ pub trait Controller: Send + Sync + Clone + 'static {
     fn get_raw_output(&self) -> Option<Bytes> {
         None
     }
+
+    /// Server side: record which peer sent the request and which peer it was
+    /// addressed to, as carried by the RPC packet.
+    fn set_peer_ids(&mut self, _from_peer: u32, _to_peer: u32) {}
+    /// Server side: the peer the request came from, or `None` when the request
+    /// did not arrive over the peer RPC transport (local management, tests).
+    /// Checks that need a remote identity must treat `None` as "deny".
+    fn source_peer_id(&self) -> Option<u32> {
+        None
+    }
+    fn destination_peer_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -46,6 +59,25 @@ pub struct BaseController {
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
     pub tunnel_info: Option<TunnelInfo>,
+    /// On the server side, the peer the request came from.
+    pub from_peer_id: Option<u32>,
+    /// On the server side, the peer the request was addressed to.
+    pub to_peer_id: Option<u32>,
+}
+
+impl BaseController {
+    pub fn set_peer_ids(&mut self, from_peer: u32, to_peer: u32) {
+        self.from_peer_id = Some(from_peer);
+        self.to_peer_id = Some(to_peer);
+    }
+
+    pub fn source_peer_id(&self) -> Option<u32> {
+        self.from_peer_id
+    }
+
+    pub fn destination_peer_id(&self) -> Option<u32> {
+        self.to_peer_id
+    }
 }
 
 impl Controller for BaseController {
@@ -88,6 +120,18 @@ impl Controller for BaseController {
     fn set_tunnel_info(&mut self, tunnel_info: Option<TunnelInfo>) {
         self.tunnel_info = tunnel_info;
     }
+
+    fn set_peer_ids(&mut self, from_peer: u32, to_peer: u32) {
+        BaseController::set_peer_ids(self, from_peer, to_peer);
+    }
+
+    fn source_peer_id(&self) -> Option<u32> {
+        BaseController::source_peer_id(self)
+    }
+
+    fn destination_peer_id(&self) -> Option<u32> {
+        BaseController::destination_peer_id(self)
+    }
 }
 
 impl Default for BaseController {
@@ -100,6 +144,36 @@ impl Default for BaseController {
                 raw_output: None,
             })),
             tunnel_info: None,
+            from_peer_id: None,
+            to_peer_id: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BaseController, Controller};
+
+    #[test]
+    fn base_controller_carries_rpc_peer_ids() {
+        let mut ctrl = BaseController::default();
+        assert_eq!(ctrl.source_peer_id(), None);
+        assert_eq!(ctrl.destination_peer_id(), None);
+
+        Controller::set_peer_ids(&mut ctrl, 10, 20);
+
+        assert_eq!(Controller::source_peer_id(&ctrl), Some(10));
+        assert_eq!(Controller::destination_peer_id(&ctrl), Some(20));
+        assert_eq!(ctrl.from_peer_id, Some(10));
+        assert_eq!(ctrl.to_peer_id, Some(20));
+    }
+
+    #[test]
+    fn cloned_controller_keeps_rpc_peer_ids() {
+        let mut ctrl = BaseController::default();
+        ctrl.set_peer_ids(3, 4);
+        let cloned = ctrl.clone();
+        assert_eq!(cloned.source_peer_id(), Some(3));
+        assert_eq!(cloned.destination_peer_id(), Some(4));
     }
 }

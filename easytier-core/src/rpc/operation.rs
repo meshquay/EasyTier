@@ -125,6 +125,8 @@ impl RpcOperationSession {
                             .timeout_ms
                             .map(std::time::Duration::from_millis),
                         None,
+                        // Operation sessions are local (WASI runtime); no peer ids.
+                        None,
                     )
                     .await
                 } => {
