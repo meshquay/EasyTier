@@ -360,6 +360,9 @@ fn validate_mapped_addr(addr: SocketAddr, is_v6: bool) -> anyhow::Result<SocketA
     Ok(addr)
 }
 
+// TODO(WP3b): H1 mapped-address validation. This checks only the form of
+// the address a peer sends; WP3b checks it against what this node knows of
+// that peer before dialing or spraying toward it.
 fn decode_mapped_addr(addr: crate::proto::common::SocketAddr) -> anyhow::Result<SocketAddr> {
     // The generic proto conversion truncates ports and defaults missing IPs.
     anyhow::ensure!(
@@ -950,6 +953,9 @@ where
         // Giga's RPC caller id (5a29ef00): None when the request did not come
         // over the peer RPC transport.
         let from_peer_id = controller.source_peer_id();
+        // TODO(WP3b): responder side of the direct-entitlement gates S1-S4:
+        // decline a caller that is not entitled to a direct link here, before
+        // any port is held or dialed.
         if from_peer_id.is_some_and(super::is_udp_only_peer) {
             // The initiator takes this answer as "no TCP punching here",
             // blacklists this node and stops punching it.
@@ -1241,6 +1247,9 @@ where
     }
 
     /// The mode this node offers the peer for a round, and whether the round sprays.
+    // TODO(WP3b): PeerFeatureFlag capability bit. Every peer is offered
+    // FakeTCP version 1 today and an older peer answers with plain TCP; WP3b
+    // offers FakeTCP only to a peer whose feature flag carries the bit.
     async fn offered_round(&self, dst_peer_id: PeerId) -> (PunchMode, bool) {
         let offered_mode = PunchMode::negotiate(
             self.peer_source.faketcp_hole_punching_enabled(),
@@ -1538,6 +1547,8 @@ where
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
+            // TODO(WP3b): initiator side of the direct-entitlement gates S1-S4:
+            // skip a candidate this node is not entitled to reach directly.
             let static_allowed = should_background_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
                 false,

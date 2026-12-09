@@ -81,6 +81,8 @@ const MAX_TX_COPIES: u8 = 8;
 /// process with [`set_tx_redundancy`]. Nothing reads the environment: the
 /// Giga client runs the core with environment parsing off. Until something
 /// sets it, punched sockets send a single copy.
+// TODO(WP3b): uplink copies = 2. The faketcp_tx_copies flag defaults to 2 on
+// every host; WP3b decides whether only the uplink side sends copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TxRedundancy {
     copies: u8,
