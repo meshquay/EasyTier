@@ -131,6 +131,42 @@ pub(crate) trait HolePunchTunnelSink: Send + Sync + 'static {
 pub(crate) const PUNCH_CALLER_ID_MISMATCH: &str =
     "hole punch caller id does not match the authenticated sender";
 
+/// Giga (ft3d): lets a warning about one peer through at most once per
+/// [`PeerWarnLimiter::INTERVAL`], so a member cannot fill the log with
+/// refused requests. The refusals themselves are still counted.
+#[derive(Default)]
+pub(crate) struct PeerWarnLimiter {
+    last: Mutex<BTreeMap<PeerId, Instant>>,
+}
+
+impl PeerWarnLimiter {
+    pub(crate) const INTERVAL: Duration = Duration::from_secs(60);
+    /// Peers remembered at most; past it, warnings wait for old entries.
+    const MAX_PEERS: usize = 1024;
+
+    /// Whether a warning about `peer_id` may be logged now.
+    pub(crate) fn allow(&self, peer_id: PeerId) -> bool {
+        self.allow_at(peer_id, Instant::now())
+    }
+
+    fn allow_at(&self, peer_id: PeerId, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap();
+        if let Some(at) = last.get(&peer_id)
+            && now.saturating_duration_since(*at) < Self::INTERVAL
+        {
+            return false;
+        }
+        if last.len() >= Self::MAX_PEERS && !last.contains_key(&peer_id) {
+            last.retain(|_, at| now.saturating_duration_since(*at) < Self::INTERVAL);
+            if last.len() >= Self::MAX_PEERS {
+                return false;
+            }
+        }
+        last.insert(peer_id, now);
+        true
+    }
+}
+
 /// Giga (ft3d): the caller of a hole-punch RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PunchCaller {
@@ -185,6 +221,24 @@ pub(crate) fn punch_caller(controller: &BaseController) -> Result<PunchCaller, P
 #[cfg(test)]
 mod punch_caller_tests {
     use super::*;
+
+    #[test]
+    fn peer_warn_limiter_lets_one_warning_per_peer_through_per_interval() {
+        let limiter = PeerWarnLimiter::default();
+        let start = Instant::now();
+        assert!(limiter.allow_at(7, start));
+        assert!(!limiter.allow_at(7, start + Duration::from_secs(59)));
+        assert!(limiter.allow_at(8, start + Duration::from_secs(1)));
+        assert!(limiter.allow_at(7, start + PeerWarnLimiter::INTERVAL));
+
+        // A flood of distinct ids is capped; old entries make room again.
+        let flood = PeerWarnLimiter::default();
+        for peer in 0..PeerWarnLimiter::MAX_PEERS as PeerId {
+            assert!(flood.allow_at(peer, start));
+        }
+        assert!(!flood.allow_at(1_000_000, start));
+        assert!(flood.allow_at(1_000_000, start + PeerWarnLimiter::INTERVAL));
+    }
 
     fn controller(named: Option<PeerId>, authenticated: Option<PeerId>) -> BaseController {
         let mut controller = BaseController::default();

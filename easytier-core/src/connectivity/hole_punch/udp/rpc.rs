@@ -21,7 +21,7 @@ use crate::{
         UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpSymPunchLock,
     },
     connectivity::{
-        hole_punch::{PUNCH_CALLER_ID_MISMATCH, PunchCallerRefusal, punch_caller},
+        hole_punch::{PUNCH_CALLER_ID_MISMATCH, PeerWarnLimiter, PunchCallerRefusal, punch_caller},
         stun::StunInfoProvider,
     },
     proto::{
@@ -350,6 +350,8 @@ where
     /// Giga (ft3d): requests refused because the transport proved a sender
     /// other than the caller id they name.
     caller_id_mismatches: AtomicU64,
+    /// Giga (ft3d): at most one refusal warning per peer and minute.
+    warn_limiter: PeerWarnLimiter,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -369,6 +371,7 @@ where
             inner,
             caller_gate,
             caller_id_mismatches: AtomicU64::new(0),
+            warn_limiter: PeerWarnLimiter::default(),
         })
     }
 
@@ -396,12 +399,14 @@ where
                 authenticated,
             }) => {
                 let refused = self.caller_id_mismatches.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(
-                    named,
-                    authenticated,
-                    refused,
-                    "udp hole punch rpc refused: caller id is not the authenticated sender"
-                );
+                if self.warn_limiter.allow(authenticated) {
+                    tracing::warn!(
+                        named,
+                        authenticated,
+                        refused,
+                        "udp hole punch rpc refused: caller id is not the authenticated sender"
+                    );
+                }
                 return Err(anyhow::anyhow!(PUNCH_CALLER_ID_MISMATCH).into());
             }
         };

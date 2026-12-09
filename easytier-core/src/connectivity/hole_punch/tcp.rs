@@ -129,6 +129,12 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     /// check_direct_tcp_entitlement`).
     async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool;
 
+    /// Giga (ft3d): whether `peer_id`'s route info advertises FakeTCP
+    /// punching (`RoutePeerInfo::supports_faketcp_punch`). A 2.6.3 node never
+    /// does, so a forged request it forwards sealed under its own id gets no
+    /// FakeTCP round. A member cannot forge another node's route info.
+    async fn faketcp_punch_advertised(&self, peer_id: PeerId) -> bool;
+
     fn rpc_stub(
         &self,
         dst_peer_id: PeerId,
@@ -914,8 +920,12 @@ where
     /// other than the caller id they name.
     caller_id_mismatches: AtomicU64,
     /// Giga (ft3d): FakeTCP offers answered with a plain TCP round because
-    /// the transport did not prove the caller id.
-    unauthenticated_faketcp_downgrades: AtomicU64,
+    /// the transport did not prove the caller id, or the caller's route info
+    /// does not advertise FakeTCP punching.
+    faketcp_downgrades: AtomicU64,
+    /// Giga (ft3d): at most one refusal or downgrade warning per peer and
+    /// minute.
+    warn_limiter: super::PeerWarnLimiter,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -950,7 +960,8 @@ where
             transport_sink,
             peer_source,
             caller_id_mismatches: AtomicU64::new(0),
-            unauthenticated_faketcp_downgrades: AtomicU64::new(0),
+            faketcp_downgrades: AtomicU64::new(0),
+            warn_limiter: super::PeerWarnLimiter::default(),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -995,7 +1006,7 @@ where
     /// when there is one (`super::punch_caller`): a different proved sender
     /// is refused and counted. A relayed plaintext request has no proved
     /// sender and keeps the named id, as on 2.6.3; such a caller gets no
-    /// FakeTCP round (`faketcp_for_authenticated_caller`). Link admission
+    /// FakeTCP round (`faketcp_for_caller`). Link admission
     /// (`ensure_direct_tcp_admission`, bound to the Noise key) still decides
     /// any link that follows.
     async fn ensure_caller_entitled(
@@ -1015,12 +1026,14 @@ where
                 authenticated,
             }) => {
                 let refused = self.caller_id_mismatches.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(
-                    named,
-                    authenticated,
-                    refused,
-                    "tcp hole punch rpc refused: caller id is not the authenticated sender"
-                );
+                if self.warn_limiter.allow(authenticated) {
+                    tracing::warn!(
+                        named,
+                        authenticated,
+                        refused,
+                        "tcp hole punch rpc refused: caller id is not the authenticated sender"
+                    );
+                }
                 return Err(anyhow::anyhow!(PUNCH_CALLER_ID_MISMATCH).into());
             }
         };
@@ -1038,22 +1051,36 @@ where
         Ok(caller)
     }
 
-    /// Giga (ft3d): a FakeTCP round only for a caller the transport proved.
-    /// Any other negotiated FakeTCP round is answered as plain TCP, which the
-    /// initiator runs as its fallback, under the same round caps.
-    fn faketcp_for_authenticated_caller(&self, mode: PunchMode, caller: PunchCaller) -> PunchMode {
-        if mode != PunchMode::FakeTcp || caller.authenticated {
+    /// Giga (ft3d): a FakeTCP round only for a caller the transport proved
+    /// and whose route info advertises FakeTCP punching (a 2.6.3 node that
+    /// forwards a forged request sealed under its own id does not). Any other
+    /// negotiated FakeTCP round is answered as plain TCP, which the initiator
+    /// runs as its fallback, under the same round caps.
+    async fn faketcp_for_caller(&self, mode: PunchMode, caller: PunchCaller) -> PunchMode {
+        if mode != PunchMode::FakeTcp {
             return mode;
         }
-        let downgraded = self
-            .unauthenticated_faketcp_downgrades
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        tracing::warn!(
-            caller = caller.id,
-            downgraded,
-            "FakeTCP offer from a caller the transport did not authenticate; running a plain TCP round"
-        );
+        let reason = if !caller.authenticated {
+            "the transport did not authenticate the caller"
+        } else {
+            let advertised = match self.peer_source.upgrade() {
+                Some(peer_source) => peer_source.faketcp_punch_advertised(caller.id).await,
+                None => false,
+            };
+            if advertised {
+                return mode;
+            }
+            "the caller's route info does not advertise FakeTCP punching"
+        };
+        let downgraded = self.faketcp_downgrades.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.warn_limiter.allow(caller.id) {
+            tracing::warn!(
+                caller = caller.id,
+                downgraded,
+                reason,
+                "FakeTCP offer answered with a plain TCP round"
+            );
+        }
         PunchMode::Tcp
     }
 
@@ -1158,7 +1185,7 @@ where
             self.host.supports_faketcp_hole_punch(),
             input.faketcp_version,
         );
-        let mode = self.faketcp_for_authenticated_caller(mode, punch_caller);
+        let mode = self.faketcp_for_caller(mode, punch_caller).await;
         let sweep_requested = mode == PunchMode::FakeTcp && input.sweep == Some(true);
         let sweep = sweep_requested && self.faketcp_sweep.load(Ordering::Relaxed);
         if sweep_requested && !sweep {
@@ -2437,6 +2464,9 @@ mod tests {
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             true
         }
+        async fn faketcp_punch_advertised(&self, _: PeerId) -> bool {
+            true
+        }
         fn rpc_stub(
             &self,
             _: PeerId,
@@ -3240,6 +3270,8 @@ mod tests {
     #[derive(Default)]
     struct EntitlementPeerSource {
         entitled: Vec<PeerId>,
+        /// Giga (ft3d): peers whose route info lacks the FakeTCP bit.
+        no_faketcp_advert: Vec<PeerId>,
         candidates: Vec<TcpPunchCandidate>,
         rpc_stubs: AtomicUsize,
         faketcp: bool,
@@ -3278,6 +3310,10 @@ mod tests {
 
         async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
             self.entitled.contains(&peer_id)
+        }
+
+        async fn faketcp_punch_advertised(&self, peer_id: PeerId) -> bool {
+            !self.no_faketcp_advert.contains(&peer_id)
         }
 
         fn rpc_stub(
@@ -3487,6 +3523,9 @@ mod tests {
         async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
             self.entitled.load(Ordering::Relaxed)
         }
+        async fn faketcp_punch_advertised(&self, _: PeerId) -> bool {
+            true
+        }
         fn rpc_stub(
             &self,
             dst_peer_id: PeerId,
@@ -3688,12 +3727,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.faketcp_version, Some(0));
-        assert_eq!(
-            server
-                .unauthenticated_faketcp_downgrades
-                .load(Ordering::Relaxed),
-            0
-        );
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 0);
 
         for request in [faketcp_request(), sweep] {
             let response = server
@@ -3708,12 +3742,7 @@ mod tests {
                 PunchMode::Tcp
             );
         }
-        assert_eq!(
-            server
-                .unauthenticated_faketcp_downgrades
-                .load(Ordering::Relaxed),
-            2
-        );
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 2);
         assert!(server.active_rounds.is_empty());
         drain_rounds(&server).await;
         let seen = recorded(&events);
@@ -3736,6 +3765,75 @@ mod tests {
             "{seen:?}"
         );
         assert_eq!(server.caller_id_mismatches.load(Ordering::Relaxed), 0);
+    }
+
+    /// Giga (ft3d, FT-R blocker): a 2.6.3 node R does not drop a packet that
+    /// names R as its sender, so it forwards a member's forged request sealed
+    /// under its own id, and the request arrives authenticated as R with body
+    /// id R. R (an admin) is entitled, but its route info never advertises
+    /// FakeTCP punching, so the FakeTCP offer gets a plain TCP round, counted.
+    /// A caller that advertises the bit gets its FakeTCP round.
+    #[tokio::test]
+    async fn faketcp_needs_the_callers_route_info_to_advertise_faketcp() {
+        let events = Events::default();
+        let peer_source = Arc::new(EntitlementPeerSource {
+            entitled: vec![7, 9],
+            no_faketcp_advert: vec![9],
+            ..Default::default()
+        });
+        let entitlement: Weak<EntitlementPeerSource> = Arc::downgrade(&peer_source);
+        let server = TcpHolePunchServer::new(
+            Arc::new(TestHost::new(true, events.clone())),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+            entitlement,
+        );
+        server.set_faketcp_sweep(true);
+        server.stopping.store(false, Ordering::Release);
+
+        // The laundered request: authenticated as 9, naming 9.
+        for request in [
+            faketcp_request(),
+            TcpHolePunchRequest {
+                sweep: Some(true),
+                ..faketcp_request()
+            },
+        ] {
+            let response = server
+                .exchange_mapped_addr(named_by(9, Some(9)), request)
+                .await
+                .unwrap();
+            assert_eq!(response.faketcp_version, Some(0));
+            assert!(response.round_token.is_none());
+        }
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 2);
+        assert!(server.active_rounds.is_empty());
+        drain_rounds(&server).await;
+        let seen = recorded(&events);
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, Event::Connect(options)
+                if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|event| matches!(event, Event::Spray(..))),
+            "{seen:?}"
+        );
+
+        let response = server
+            .exchange_mapped_addr(named_by(7, Some(7)), faketcp_request())
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(1));
+        assert_eq!(server.faketcp_downgrades.load(Ordering::Relaxed), 2);
+        drain_rounds(&server).await;
     }
 
     /// FakeTCP port, S2: with FakeTCP, spray and sweep on and the peer behind

@@ -1775,6 +1775,16 @@ impl PeerManagerCore {
         self.check_direct_tcp_entitlement(peer_id).await
     }
 
+    /// Giga (ft3d): whether `peer_id`'s route info advertises FakeTCP punching
+    /// (`RoutePeerInfo::supports_faketcp_punch`, ft3b3). The responder serves
+    /// a FakeTCP round only to such a caller; a 2.6.3 node never sets it.
+    pub(crate) async fn peer_advertises_faketcp_punch(&self, peer_id: PeerId) -> bool {
+        // FT3D-WIRE: replace with the ft3b3 route field after the merge:
+        // self.route.get_peer_info(peer_id).await.is_some_and(|info| info.supports_faketcp_punch)
+        let _ = peer_id;
+        false
+    }
+
     /// Giga: whether the credential behind Noise static key `peer_pubkey` in
     /// `network_name` (this node's network or a foreign network it serves)
     /// grants direct TCP. This is the check applied when a link is admitted.

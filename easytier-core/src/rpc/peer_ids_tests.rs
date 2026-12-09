@@ -396,6 +396,65 @@ async fn rpc_fragments_from_another_sender_do_not_complete_a_request() {
     b.stop().await;
 }
 
+/// Giga (ft3d, FT-R nit): an `Attached`-origin link between secure-mode nodes
+/// goes through the Noise handshake like any other link, so the "header
+/// names the link peer" rule in `transport_authenticated_sender` rests on a
+/// proven key there too: B holds A's static key for the link, and a call
+/// over it arrives authenticated as A.
+#[tokio::test]
+async fn attached_secure_links_carry_a_noise_session() {
+    use crate::peers::peer_manager::direct_tcp_entitlement_tests::start_admin;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let a = start_admin(94).await;
+    let b = start_admin(95).await;
+    let (client, server) = create_ring_tunnel_pair();
+    let (a_side, b_side) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            a.add_attached_ring_client_tunnel(client),
+            b.add_attached_ring_tunnel_as_server(server),
+        )
+    })
+    .await
+    .expect("attached admission must finish");
+    let (a_id, b_id) = (a.my_peer_id(), b.my_peer_id());
+    assert_eq!(a_side.unwrap().0, b_id);
+    assert_eq!(b_side.unwrap().0, a_id);
+    let a_key = PublicKey::from(&StaticSecret::from([94u8; 32]))
+        .as_bytes()
+        .to_vec();
+    assert_eq!(b.get_peer_map().get_peer_public_key(a_id), Some(a_key));
+    assert!(
+        b.get_peer_map().has_direct_attached_peer(a_id),
+        "the link to A must be the attached one"
+    );
+
+    let service = AuthRecordingService::default();
+    let network = b.network_name().to_owned();
+    b.get_peer_rpc_mgr()
+        .rpc_server()
+        .registry()
+        .register(PeerCenterRpcServer::new(service.clone()), &network);
+    let rpc = a
+        .get_peer_rpc_mgr()
+        .rpc_client()
+        .scoped_client::<PeerCenterRpcClientFactory<BaseController>>(a_id, b_id, network);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while rpc.report_peers(controller(), report(a_id)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the call over the attached link must arrive");
+    assert_eq!(
+        service.calls().first().copied(),
+        Some((Some(a_id), Some(a_id)))
+    );
+
+    a.clear_resources().await;
+    b.clear_resources().await;
+}
+
 /// Giga (ft3d): over real secure-mode links A - B - C, the RPC server
 /// controller carries the sender the transport proved:
 /// - A calling B directly: A (the link session);
