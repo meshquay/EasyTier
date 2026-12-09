@@ -3109,6 +3109,7 @@ mod tests {
                     if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)
             });
             assert_eq!(fake_connect, offered != 0, "{peer_version:?}");
+            drop(events);
 
             // The by-id accessor reads the same bit; an unlisted peer has none.
             assert_eq!(
