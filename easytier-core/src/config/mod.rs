@@ -22,6 +22,10 @@ pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
 
+/// Placeholder that replaces an authority secret (network secret, private key,
+/// credential or group secret) in configuration text and management responses.
+pub const REDACTED_SECRET: &str = "<redacted>";
+
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
     "txt:stun.easytier.cn",
     "stun.miwifi.com",
@@ -138,11 +142,26 @@ pub fn normalize_secure_mode_config(
     Ok(config)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkIdentity {
     pub network_name: String,
     pub network_secret: Option<String>,
     pub network_secret_digest: Option<NetworkSecretDigest>,
+}
+
+// Peers log their network identity; the secret and its digest stay out.
+impl std::fmt::Debug for NetworkIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |present: bool| present.then_some(REDACTED_SECRET);
+        f.debug_struct("NetworkIdentity")
+            .field("network_name", &self.network_name)
+            .field("network_secret", &redacted(self.network_secret.is_some()))
+            .field(
+                "network_secret_digest",
+                &redacted(self.network_secret_digest.is_some()),
+            )
+            .finish()
+    }
 }
 
 impl NetworkIdentity {
@@ -760,6 +779,43 @@ mod tests {
         assert!(
             error.contains("does not match generated public key"),
             "{error}"
+        );
+    }
+
+    /// Giga fe51070: a configured public key that does not belong to the
+    /// private key is rejected (2.6.3 compared the key with itself).
+    #[test]
+    fn secure_mode_rejects_mismatched_public_key() {
+        let private_key = StaticSecret::from([7_u8; 32]);
+        let other_public_key = PublicKey::from(&StaticSecret::from([8_u8; 32]));
+        let error = normalize_secure_mode_config(common_pb::SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(other_public_key.as_bytes())),
+        })
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not match generated public key")
+        );
+    }
+
+    #[test]
+    fn network_identity_debug_never_shows_the_secret_or_its_digest() {
+        let identity = NetworkIdentity::new("net".to_owned(), "super-secret".to_owned());
+        let digest = identity.network_secret_digest.unwrap();
+        let debug = format!("{identity:?}");
+
+        assert!(debug.contains("\"net\""));
+        assert!(!debug.contains("super-secret"));
+        let digest_list = format!("{digest:?}");
+        assert!(!debug.contains(&digest_list[1..digest_list.len() - 1]));
+        assert_eq!(
+            format!("{:?}", NetworkIdentity::new_credential("net".to_owned())),
+            "NetworkIdentity { network_name: \"net\", network_secret: None, \
+             network_secret_digest: None }"
         );
     }
 

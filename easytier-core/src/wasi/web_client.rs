@@ -220,7 +220,7 @@ impl Handler for HostManagementHandler {
                 let network_config = request.config.unwrap_or_default();
                 let config = hosted_network_config(&network_config).gen_config()?;
                 Ok(ValidateConfigResponse {
-                    toml_config: config.dump(),
+                    toml_config: config.dump_redacted(),
                 }
                 .encode_to_vec()
                 .into())

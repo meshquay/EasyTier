@@ -567,15 +567,11 @@ impl VirtualNic {
             }
             let dev_name = self.config.dev_name.clone();
 
-            match crate::arch::windows::add_self_to_firewall_allowlist() {
-                Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
-                    tracing::warn!(
-                        "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
-                    );
-                }
-            }
+            // The core never adds itself to the Windows Firewall allowlist:
+            // the firewall stays under the supervisor's (Portal's) control.
+            tracing::info!(
+                "Windows Firewall remains supervisor-controlled for the EasyTier process"
+            );
 
             config.tun_name(&dev_name);
             config.platform_config(|config| {
@@ -723,25 +719,15 @@ impl VirtualNic {
 
         #[cfg(target_os = "windows")]
         {
-            // Add firewall rules for virtual NIC interface to allow all traffic
-            match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
-                Ok(_) => {
-                    tracing::info!(
-                        "Successfully configured Windows Firewall for interface: {}",
-                        ifname
-                    );
-                    tracing::info!(
-                        "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
-                        ifname
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
-                    \n\tThis may cause connectivity issues with ping and other network functions.\
-                    \n\tPlease run as Administrator or manually configure Windows Firewall.\
-                    \n\tAlternatively, you can disable Windows Firewall for testing purposes.", ifname);
-                }
-            }
+            // Never open the interface in the Windows Firewall. Remove any
+            // allow-all rules an older core left for this interface, so the
+            // firewall stays under the supervisor's policy; fail closed if
+            // the stale rules cannot be removed.
+            crate::arch::windows::remove_interface_firewall_rules(&ifname)?;
+            tracing::info!(
+                "Windows Firewall remains policy-controlled for interface: {}",
+                ifname
+            );
         }
 
         Ok(Box::new(ft))
@@ -1717,6 +1703,30 @@ mod tests {
 
     use super::{NicCtx, VirtualNic};
 
+    /// Giga policy: on Windows the core never allowlists its own executable or
+    /// its TUN interface in the Windows Firewall; the supervisor owns the
+    /// firewall. Creating the NIC removes stale per-interface allow rules
+    /// instead. The calls are Windows-only and need Administrator rights, so
+    /// this guard checks the production source on every platform.
+    #[test]
+    fn windows_firewall_stays_supervisor_controlled() {
+        let source = include_str!("virtual_nic.rs");
+        let production = source
+            .split("\nmod tests {")
+            .next()
+            .expect("virtual_nic.rs has production code before its tests");
+        for forbidden in [
+            "add_self_to_firewall_allowlist(",
+            "add_interface_to_firewall_allowlist(",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "the virtual NIC must not call {forbidden}"
+            );
+        }
+        assert!(production.contains("remove_interface_firewall_rules(&ifname)?"));
+    }
+
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {
         let global_ctx = get_mock_global_ctx();
@@ -1775,7 +1785,8 @@ mod tests {
         first.run().await.unwrap();
         let name = first.get_global_ctx().get_tun_device_name().unwrap();
         let guid = RegistryManager::find_interface_guid(&name).unwrap();
-        assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+        // The core never opens its interface in the Windows Firewall.
+        assert!(list_interface_firewall_rules(&name).unwrap().is_empty());
         // The resolved name is runtime state, not an explicit request to share
         // the device when this GlobalCtx next recreates its NIC.
         assert_eq!(
@@ -1820,9 +1831,13 @@ mod tests {
                 RegistryManager::find_interface_guid(&other_name).unwrap(),
                 other_guid,
             );
-            assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+            assert!(list_interface_firewall_rules(&name).unwrap().is_empty());
             restarted.clear_resources().await;
-            assert_eq!(list_interface_firewall_rules(&other_name).unwrap().len(), 8);
+            assert!(
+                list_interface_firewall_rules(&other_name)
+                    .unwrap()
+                    .is_empty()
+            );
             if dev_name.is_none() {
                 assert!(list_interface_firewall_rules(&name).unwrap().is_empty());
             }

@@ -463,7 +463,7 @@ impl HealthChecker {
         info!(
             "Add node {} to health checker, cfg: {}",
             node_id,
-            cfg.dump()
+            cfg.dump_redacted()
         );
 
         self.instance_mgr

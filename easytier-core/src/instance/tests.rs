@@ -858,15 +858,20 @@ network_secret = "network-secret"
             )
             .await
             .unwrap();
+        // GetConfig redacts credential secrets; the live config keeps them.
         assert_eq!(
             response.config.unwrap().managed_credentials,
             vec![ManagedCredentialConfig {
                 credential_id: "pathless".to_owned(),
-                credential_secret: secret,
+                credential_secret: crate::config::REDACTED_SECRET.to_owned(),
                 expiry_unix: i64::MAX,
                 reusable: Some(true),
                 ..Default::default()
             }]
+        );
+        assert_eq!(
+            instance.toml_config().unwrap().get_managed_credentials()[0].credential_secret,
+            secret
         );
         let runtime = instance.runtime_config.snapshot();
         assert!(runtime.services.proxy.enable_exit_node);
