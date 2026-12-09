@@ -1641,6 +1641,30 @@ mod tests {
     }
 
     #[test]
+    fn faketcp_hole_punching_cli_is_optional_and_overrides_config() {
+        let parse = |argv: &[&str]| {
+            let matches = cli_command().try_get_matches_from(argv).unwrap();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap();
+            cli.network_options.flags = flags_from(&matches).unwrap();
+            cli
+        };
+        let cli = parse(&["easytier-core"]);
+        assert_eq!(cli.network_options.flags.enable_faketcp_hole_punching, None);
+        for (argument, expected) in [
+            ("--enable-faketcp-hole-punching", true),
+            ("--enable-faketcp-hole-punching=false", false),
+        ] {
+            let cli = parse(&["easytier-core", argument]);
+            let config =
+                TomlConfigLoader::new_from_str("[flags]\nenable_faketcp_hole_punching = true")
+                    .unwrap();
+            cli.network_options.merge_into(&config).unwrap();
+            assert_eq!(config.get_flags().enable_faketcp_hole_punching, expected);
+            assert_eq!(config.get_flags().default_protocol, "tcp");
+        }
+    }
+
+    #[test]
     fn test_parse_listeners() {
         type IpSchemeMap = fn(&IpScheme) -> String;
 
