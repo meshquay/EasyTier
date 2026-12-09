@@ -436,6 +436,8 @@ mod tests {
         info: &RoutePeerInfo,
         fields: &[&str],
     ) {
+        use prost_reflect::ReflectMessage as _;
+
         let mut decoded_raw = prost_reflect::DynamicMessage::new(raw.descriptor());
         decoded_raw.transcode_from(info).unwrap();
         for field_name in fields {
