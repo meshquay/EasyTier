@@ -235,6 +235,7 @@ impl PortablePeerManagerConfig {
         };
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
         runtime.feature_flags.avoid_relay_data |= flags.disable_relay_data;
+        runtime.feature_flags.drops_relay_data |= flags.disable_relay_data;
         let foreign_context_default_flags = flags.clone();
         Self {
             snapshot: PeerRuntimeSnapshot::new(runtime, flags),
@@ -915,6 +916,7 @@ impl PeerManagerCore {
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
         runtime.feature_flags.need_p2p = flags.need_p2p;
         runtime.feature_flags.avoid_relay_data |= flags.disable_relay_data;
+        runtime.feature_flags.drops_relay_data |= flags.disable_relay_data;
         runtime_config.update_peer(Arc::new(config.snapshot.clone()));
         let public_ipv6_state = public_ipv6_runtime.clone();
         let public_ipv6_runtime: Arc<dyn PublicIpv6Runtime> = public_ipv6_runtime;
@@ -1510,6 +1512,10 @@ impl PeerManagerCore {
 
     pub fn tcp_hole_punching_disabled(&self) -> bool {
         self.context.flags().disable_tcp_hole_punching
+    }
+
+    pub fn faketcp_hole_punching_enabled(&self) -> bool {
+        self.context.flags().enable_faketcp_hole_punching
     }
 
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
@@ -2336,10 +2342,27 @@ impl PeerMaintenanceTasks {
 
     async fn spawn_clean_peer_without_conn_routine(&self, tasks: &Mutex<JoinSet<()>>) {
         let peer_map = self.peer_map.clone();
+        let mut peer_events = self.context.subscribe_peer_events();
         tasks.lock().await.spawn(async move {
             loop {
                 peer_map.clean_peer_without_conn().await;
-                crate::foundation::time::sleep(std::time::Duration::from_secs(3)).await;
+                let sleep = crate::foundation::time::sleep(std::time::Duration::from_secs(3));
+                let Some(events) = peer_events.as_mut() else {
+                    sleep.await;
+                    continue;
+                };
+                // A peer whose last connection closed leaves the map right away, so
+                // nothing treats it as directly reachable any more.
+                let closed = tokio::select! {
+                    _ = sleep => false,
+                    event = events.recv() => matches!(
+                        event,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ),
+                };
+                if closed {
+                    peer_events = None;
+                }
             }
         });
     }
@@ -3574,7 +3597,12 @@ pub(crate) async fn send_msg_internal(
         {
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
-        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+        // A peer whose connections carry no data yet is reached through the
+        // route instead; p2p_only forbids that route, so it still goes direct.
+        let msg = if let Some(peer) = peers
+            .get_peer_by_id(dst_peer_id)
+            .filter(|peer| p2p_only || peer.carries_data())
+        {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
                 Some(_) if p2p_only => {
