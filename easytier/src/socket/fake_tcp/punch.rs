@@ -153,14 +153,14 @@ impl Handshake {
         }
         if let (Some(local), Some(peer), Some((seq, ack, remote_mac))) =
             (self.local_syn, self.peer_syn, self.peer_ack)
+            && seq == peer.wrapping_add(1)
+            && ack == local.wrapping_add(1)
         {
-            if seq == peer.wrapping_add(1) && ack == local.wrapping_add(1) {
-                self.initial = Some(InitialSequence {
-                    seq: ack,
-                    ack: seq,
-                    remote_mac,
-                });
-            }
+            self.initial = Some(InitialSequence {
+                seq: ack,
+                ack: seq,
+                remote_mac,
+            });
         }
     }
 }
@@ -231,12 +231,13 @@ impl Flow {
         let Some((_, _, _, tcp)) = parse_ip_packet(&packet) else {
             return;
         };
-        if !outbound && !tcp.syn() && !tcp.payload().is_empty() {
-            if let Some(sender) = self.sender.lock().unwrap().as_ref() {
-                if matches!(sender.try_send(packet), Err(flume::TrySendError::Full(_))) {
-                    self.queue_full_drops.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        if !outbound
+            && !tcp.syn()
+            && !tcp.payload().is_empty()
+            && let Some(sender) = self.sender.lock().unwrap().as_ref()
+            && matches!(sender.try_send(packet), Err(flume::TrySendError::Full(_)))
+        {
+            self.queue_full_drops.fetch_add(1, Ordering::Relaxed);
         }
     }
 

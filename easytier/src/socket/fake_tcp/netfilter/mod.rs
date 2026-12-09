@@ -19,29 +19,25 @@ pub(super) fn create_punch_tun(
     remote: Option<SocketAddr>,
     local: SocketAddr,
 ) -> io::Result<Arc<dyn super::stack::Tun>> {
-    #[cfg(target_os = "linux")]
-    {
-        return Ok(Arc::new(linux_bpf::LinuxBpfTun::new_punch(
-            interface_name,
-            remote,
-            local,
-        )?));
-    }
-    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        let _ = (interface_name, remote);
-        return Ok(Arc::new(windivert::WinDivertTun::new_punch(local)?));
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        all(windows, any(target_arch = "x86_64", target_arch = "x86"))
-    )))]
-    {
-        let _ = (interface_name, remote, local);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "FakeTCP punch raw driver is unavailable",
-        ))
+    cfg_select! {
+        target_os = "linux" => {
+            Ok(Arc::new(linux_bpf::LinuxBpfTun::new_punch(
+                interface_name,
+                remote,
+                local,
+            )?))
+        }
+        all(windows, any(target_arch = "x86_64", target_arch = "x86")) => {
+            let _ = (interface_name, remote);
+            Ok(Arc::new(windivert::WinDivertTun::new_punch(local)?))
+        }
+        _ => {
+            let _ = (interface_name, remote, local);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTCP punch raw driver is unavailable",
+            ))
+        }
     }
 }
 
