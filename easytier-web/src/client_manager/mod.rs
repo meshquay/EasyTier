@@ -604,7 +604,8 @@ impl
                 .get_heartbeat_req()
                 .await
                 .is_none_or(|heartbeat| heartbeat.support_dns_config_patch != Some(true));
-            let saved = if retain_saved_dns || source.is_none() {
+            let redacted = easytier_core::config::api::network_config_has_redacted_secrets(&config);
+            let saved = if retain_saved_dns || redacted || source.is_none() {
                 self.storage
                     .db()
                     .get_network_config(identify, &inst_id.to_string())
@@ -619,6 +620,16 @@ impl
                     .get_network_config()
                     .map_err(RemoteClientError::PersistentError)?
                     .dns;
+            }
+            if redacted && let Some(saved) = &saved {
+                // Cores redact their secrets; the editor needs the saved ones.
+                let saved = saved
+                    .get_network_config()
+                    .map_err(RemoteClientError::PersistentError)?;
+                easytier_core::config::api::restore_redacted_network_config_secrets(
+                    &mut config,
+                    &saved,
+                );
             }
             let source = source.unwrap_or_else(|| {
                 saved
