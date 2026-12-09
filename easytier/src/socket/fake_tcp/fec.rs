@@ -50,6 +50,10 @@ const PARITY_HEADER_LEN: usize = 8;
 const REPORT_LEN: usize = 20;
 
 const GROUP_LEN: usize = 16;
+/// Most parity shards the sender gives a group: a reported run of losses
+/// takes at most half of it. A parity envelope that claims a larger group or
+/// more parity is refused.
+const MAX_PARITY: usize = GROUP_LEN / 2;
 /// Longest a group stays open when traffic never pauses.
 const GROUP_SPAN: Duration = Duration::from_millis(4);
 /// A group's parity leaves this long after its last datagram, all shards
@@ -98,6 +102,9 @@ const MAX_REST: Duration = Duration::from_secs(300);
 /// second of a 2000 packet/s stream.
 const RING_LEN: usize = 512;
 const GROUP_LIFETIME: Duration = Duration::from_millis(200);
+/// Groups that wait for parity at once; a new one beyond this pushes out the
+/// oldest. A clean path keeps none, and a lossy one keeps a few at a time.
+const MAX_GROUPS: usize = 64;
 pub(super) const STATS_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Powers of the generator 2 modulo x^8 + x^4 + x^3 + x^2 + 1 (0x11d), twice
@@ -550,13 +557,14 @@ impl Sender {
             return;
         };
         if !precedes(report.first, trial.first) {
-            trial.wire_lost += report.wire_lost;
-            trial.residual += report.residual;
+            // The peer chose these numbers.
+            trial.wire_lost = trial.wire_lost.saturating_add(report.wire_lost);
+            trial.residual = trial.residual.saturating_add(report.residual);
         }
         if now.duration_since(trial.started) < TRIAL || trial.wire_lost < TRIAL_LOSSES {
             return;
         }
-        let rebuilt = trial.wire_lost - trial.residual;
+        let rebuilt = trial.wire_lost.saturating_sub(trial.residual);
         if rebuilt as f32 >= WORTHWHILE * trial.wire_lost as f32 {
             self.failed_trials = 0;
             trial.started = now;
@@ -710,7 +718,8 @@ impl Receiver {
         );
         if datagrams == 0
             || index >= parity
-            || datagrams + parity > 256
+            || datagrams > GROUP_LEN
+            || parity > MAX_PARITY
             || shard.len() < 3
             || behind(first)
         {
@@ -739,6 +748,9 @@ impl Receiver {
                 position
             }
             None => {
+                if self.groups.len() >= MAX_GROUPS {
+                    self.groups.pop_front();
+                }
                 self.groups.push_back(ParityGroup {
                     first,
                     datagrams,
@@ -1489,5 +1501,90 @@ mod tests {
         receiver.release(start + HOLD, &mut out);
         assert_eq!(ids(&out), [5, 6, 7]);
         assert_eq!(receiver.hold_deadline(), None);
+    }
+
+    /// A parity envelope body that claims `k` datagrams and `m` shards.
+    fn parity_body(first: u32, k: u8, m: u8, index: u8) -> Vec<u8> {
+        let mut body = first.to_be_bytes().to_vec();
+        body.extend_from_slice(&[k, m, index, 0]);
+        body.extend_from_slice(&[1; 40]);
+        body
+    }
+
+    #[test]
+    fn parity_for_oversized_groups_is_refused() {
+        let start = Instant::now();
+        let mut receiver = Receiver::default();
+        let mut delivered = RedundantWindow::default();
+        let mut out = Vec::new();
+        for (k, m, index) in [
+            (GROUP_LEN as u8 + 1, 1, 0),
+            (1, MAX_PARITY as u8 + 1, 0),
+            (255, 1, 0),
+            (128, 128, 127),
+            (1, 255, 254),
+            (0, 1, 0),
+            (4, 2, 2),
+        ] {
+            receiver.on_parity(
+                &parity_body(0, k, m, index),
+                &mut delivered,
+                start,
+                &mut out,
+            );
+            assert!(receiver.groups.is_empty(), "k {k} m {m} index {index}");
+        }
+        receiver.on_parity(
+            &parity_body(0, GROUP_LEN as u8, MAX_PARITY as u8, MAX_PARITY as u8 - 1),
+            &mut delivered,
+            start,
+            &mut out,
+        );
+        assert_eq!(receiver.groups.len(), 1);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn groups_waiting_for_parity_are_capped() {
+        let start = Instant::now();
+        let mut receiver = Receiver::default();
+        let mut delivered = RedundantWindow::default();
+        let mut out = Vec::new();
+        let groups = 4 * MAX_GROUPS as u32;
+        for group in 0..groups {
+            let body = parity_body(group * GROUP_LEN as u32, GROUP_LEN as u8, 2, 0);
+            receiver.on_parity(&body, &mut delivered, start, &mut out);
+            assert!(receiver.groups.len() <= MAX_GROUPS);
+        }
+        assert_eq!(receiver.groups.len(), MAX_GROUPS);
+        // The oldest went first.
+        let oldest = (groups - MAX_GROUPS as u32) * GROUP_LEN as u32;
+        assert_eq!(receiver.groups.front().unwrap().first, oldest);
+        // A further shard of a kept group still joins it.
+        let body = parity_body(oldest, GROUP_LEN as u8, 2, 1);
+        receiver.on_parity(&body, &mut delivered, start, &mut out);
+        assert_eq!(receiver.groups.len(), MAX_GROUPS);
+        assert_eq!(receiver.groups.front().unwrap().shards.len(), 2);
+    }
+
+    #[test]
+    fn trial_sums_of_peer_reported_counts_cannot_overflow() {
+        let start = Instant::now();
+        let mut sender = lossy_sender(start);
+        // Parity flows, so a trial runs from id 0.
+        assert!(sender.push(0, b"datagram", start));
+        let huge: Vec<u8> = [0, u32::MAX, u32::MAX, u32::MAX, 1]
+            .iter()
+            .flat_map(|field| field.to_be_bytes())
+            .collect();
+        for _ in 0..3 {
+            assert_eq!(sender.on_report(&huge, start), Some(1.0));
+        }
+        let trial = sender.trial.as_ref().unwrap();
+        assert_eq!((trial.wire_lost, trial.residual), (u32::MAX, u32::MAX));
+        // Judged when its time is up: parity rebuilt nothing and rests.
+        assert_eq!(sender.on_report(&huge, start + TRIAL), Some(1.0));
+        assert!(sender.trial.is_none());
+        assert_eq!(sender.take_rest(), Some(REST));
     }
 }
