@@ -281,6 +281,7 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
+        let mut last_rx_packets = self.throughput_stats.rx_packets();
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -312,6 +313,18 @@ impl PeerConnPinger {
                 loss_rate_stats_1.record_latency(1);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
             }
+
+            // A peer without liveness echo (2.6.3) cannot prove reachability
+            // through data traffic, so Pongs delayed behind a busy link would
+            // close a working connection. Keep 2.6.3's own rule for such peers:
+            // ingress on this connection since the last round resets the
+            // counter. A one-way failure is still detected by the side that
+            // receives nothing.
+            let current_rx_packets = self.throughput_stats.rx_packets();
+            if !self.liveness.is_enabled() && current_rx_packets != last_rx_packets {
+                loss_counter.store(0, Ordering::Relaxed);
+            }
+            last_rx_packets = current_rx_packets;
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
 
@@ -479,8 +492,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn ingress_traffic_does_not_mask_failed_round_trips() {
+    /// Run the pinger against a peer that never answers while unrelated
+    /// ingress keeps arriving; true when the pinger gave up within 12 s.
+    async fn pinger_gives_up_despite_ingress(liveness: PeerConnLiveness) -> bool {
         let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
         let tunnel = MpscTunnel::new(local_tunnel, None);
         let (ctrl_sender, _) = broadcast::channel(16);
@@ -495,7 +509,7 @@ mod tests {
             throughput.clone(),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
-            PeerConnLiveness::new(),
+            liveness,
             Duration::from_secs(32),
         );
 
@@ -508,10 +522,28 @@ mod tests {
 
         let result = timeout(Duration::from_secs(12), pinger.pingpong()).await;
         ingress.abort();
+        result.is_ok()
+    }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_traffic_does_not_mask_failed_round_trips() {
+        // A 2.7 peer advertises liveness echo, so only a matching Pong or
+        // echo counts as proof of a round trip.
+        let liveness = PeerConnLiveness::new();
+        liveness.set_enabled(true);
         assert!(
-            result.is_ok(),
+            pinger_gives_up_despite_ingress(liveness).await,
             "unrelated ingress traffic kept a failed round-trip alive"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_traffic_keeps_a_263_peer_alive() {
+        // A 2.6.3 peer advertises no liveness echo. As between two 2.6.3
+        // nodes, ingress on the connection keeps it open while Pongs are late.
+        assert!(
+            !pinger_gives_up_despite_ingress(PeerConnLiveness::new()).await,
+            "a busy 2.6.3 connection was closed because its Pongs were late"
         );
     }
 
