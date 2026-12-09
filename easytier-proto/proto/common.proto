@@ -95,6 +95,26 @@ message Flags {
 
   // Experimental, opt-in; requires matching peer and host capability.
   bool enable_faketcp_hole_punching = 48 [(easytier.flag) = { default: "false" }];
+
+  // FakeTCP tuning. These act only on punched FakeTCP connections, so only
+  // with enable_faketcp_hole_punching. The FEC, transmit copies and pacer
+  // switches are process-wide: the instance applies them when it starts.
+  //
+  // Reed-Solomon parity and loss reports on punched FakeTCP flows.
+  bool faketcp_fec = 49 [(easytier.flag) = { default: "false" }];
+  // Pace bursts on tunnels whose FakeTCP path reports loss.
+  bool faketcp_pacer = 50 [(easytier.flag) = { default: "false" }];
+  // Initiator: spray SYNs toward a peer behind a symmetric TCP NAT and ask it
+  // to sweep.
+  bool faketcp_spray = 51 [(easytier.flag) = { default: "false" }];
+  // Responder: honour a sweep request (dial from many fresh local ports).
+  bool faketcp_sweep = 52 [(easytier.flag) = { default: "false" }];
+  // Hop limit of the sprayed SYNs; 0 keeps the OS default.
+  uint32 faketcp_spray_ttl = 53 [(easytier.flag) = { default: "0" }];
+  // Copies of every datagram sent over a punched FakeTCP connection (1-8).
+  uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "2" }];
+  // Gap between those copies in milliseconds (at most 20).
+  uint32 faketcp_tx_spacing_ms = 55 [(easytier.flag) = { default: "2" }];
 }
 
 

@@ -191,6 +191,27 @@ core_clap:
   enable_faketcp_hole_punching:
     en: "enable experimental FakeTCP hole punching when both peers and the host support it (default: false)"
     zh-CN: "启用实验性 FakeTCP 打洞，需要双方节点与运行环境支持（默认关闭）"
+  faketcp_fec:
+    en: "send Reed-Solomon parity on punched FakeTCP connections to peers that support it (default: false)"
+    zh-CN: "在打洞建立的 FakeTCP 连接上向支持的节点发送 Reed-Solomon 纠错包（默认关闭）"
+  faketcp_pacer:
+    en: "pace bursts on tunnels whose FakeTCP path reports loss (default: false)"
+    zh-CN: "FakeTCP 路径报告丢包时平滑隧道的突发流量（默认关闭）"
+  faketcp_spray:
+    en: "when punching FakeTCP to a peer behind a symmetric TCP NAT, spray SYNs toward it and ask it to sweep (default: false)"
+    zh-CN: "向对称型 TCP NAT 后的节点进行 FakeTCP 打洞时，先向其散发 SYN 并请求对方扫描端口（默认关闭）"
+  faketcp_sweep:
+    en: "answer a peer's FakeTCP sweep request by dialing from many fresh local ports (default: false)"
+    zh-CN: "响应对方的 FakeTCP 扫描请求，从大量新的本地端口发起连接（默认关闭）"
+  faketcp_spray_ttl:
+    en: "hop limit of the sprayed FakeTCP SYNs, 1-255; 0 keeps the OS default (default: 0)"
+    zh-CN: "FakeTCP 散发 SYN 的跳数上限，1-255；0 表示使用系统默认值（默认 0）"
+  faketcp_tx_copies:
+    en: "copies (1-8) of every datagram sent over a punched FakeTCP connection (default: 2)"
+    zh-CN: "打洞建立的 FakeTCP 连接上每个数据报发送的份数，1-8（默认 2）"
+  faketcp_tx_spacing_ms:
+    en: "gap between those copies in milliseconds, at most 20 (default: 2)"
+    zh-CN: "上述副本之间的间隔毫秒数，最多 20（默认 2）"
   disable_tcp_hole_punching:
     en: "disable tcp hole punching"
     zh-CN: "禁用TCP打洞功能"
