@@ -28,8 +28,12 @@ pub struct UdpPunchCandidate {
 }
 
 /// How long a peer goes without a direct connection before UDP punching joins
-/// FakeTCP punching: long enough for two FakeTCP rounds.
-pub const UDP_FALLBACK_AFTER: Duration = Duration::from_secs(120);
+/// FakeTCP punching: long enough for two FakeTCP rounds (15 s each) and the
+/// backoff between them. Giga's release value; StreamTier waits 120 s.
+// TODO(WP3b): UDP fallback after 40 s is WP3b's item; this sets only the
+// constant. WP3b owns when the gate opens (direct-entitlement gates S1-S4) and
+// what the fallback connection does once FakeTCP gets through.
+pub const UDP_FALLBACK_AFTER: Duration = Duration::from_secs(40);
 
 /// With FakeTCP punching on, UDP punching is the fallback. A peer gets it at
 /// once when both TCP NATs are symmetric, since no FakeTCP round can start
@@ -256,7 +260,12 @@ mod tests {
         assert!(tasks.is_empty());
     }
 
-    fn admitted(gate: &UdpFallbackGate, now: Instant, my_tcp: NatType, candidates: Vec<UdpPunchCandidate>) -> Vec<PeerId> {
+    fn admitted(
+        gate: &UdpFallbackGate,
+        now: Instant,
+        my_tcp: NatType,
+        candidates: Vec<UdpPunchCandidate>,
+    ) -> Vec<PeerId> {
         gate.admit(now, my_tcp, candidates, |_| false)
             .into_iter()
             .map(|candidate| candidate.peer_id)
@@ -275,7 +284,15 @@ mod tests {
         assert!(admitted(&gate, start, NatType::FullCone, peers()).is_empty());
         let almost = start + UDP_FALLBACK_AFTER - Duration::from_secs(1);
         assert!(admitted(&gate, almost, NatType::FullCone, peers()).is_empty());
-        assert_eq!(admitted(&gate, start + UDP_FALLBACK_AFTER, NatType::FullCone, peers()), [2, 3]);
+        assert_eq!(
+            admitted(
+                &gate,
+                start + UDP_FALLBACK_AFTER,
+                NatType::FullCone,
+                peers()
+            ),
+            [2, 3]
+        );
     }
 
     #[test]
@@ -290,7 +307,15 @@ mod tests {
         };
 
         let now = Instant::now();
-        assert_eq!(admitted(&gate, now, NatType::Symmetric, vec![symmetric_peer, cone_peer, unknown_peer]), [2]);
+        assert_eq!(
+            admitted(
+                &gate,
+                now,
+                NatType::Symmetric,
+                vec![symmetric_peer, cone_peer, unknown_peer]
+            ),
+            [2]
+        );
     }
 
     #[test]
@@ -307,16 +332,29 @@ mod tests {
         let later = start + UDP_FALLBACK_AFTER;
         assert!(admitted(&gate, later, NatType::FullCone, vec![direct]).is_empty());
         assert!(admitted(&gate, later, NatType::FullCone, vec![relayed.clone()]).is_empty());
-        assert_eq!(admitted(&gate, later + UDP_FALLBACK_AFTER, NatType::FullCone, vec![relayed]), [2]);
+        assert_eq!(
+            admitted(
+                &gate,
+                later + UDP_FALLBACK_AFTER,
+                NatType::FullCone,
+                vec![relayed]
+            ),
+            [2]
+        );
     }
 
     #[test]
     fn a_udp_only_peer_starts_at_once() {
         let gate = UdpFallbackGate::default();
-        let peers = vec![candidate(2, NatType::PortRestricted), candidate(3, NatType::PortRestricted)];
+        let peers = vec![
+            candidate(2, NatType::PortRestricted),
+            candidate(3, NatType::PortRestricted),
+        ];
 
         let admitted: Vec<PeerId> = gate
-            .admit(Instant::now(), NatType::FullCone, peers, |peer_id| peer_id == 3)
+            .admit(Instant::now(), NatType::FullCone, peers, |peer_id| {
+                peer_id == 3
+            })
             .into_iter()
             .map(|candidate| candidate.peer_id)
             .collect();
