@@ -614,16 +614,19 @@ impl TomlConfig {
 
         let old_ns = config.get_network_identity();
 
-        // Detect credential mode: secure_mode enabled + no network_secret in TOML
+        // Detect credential mode. A [network_identity] without network_secret
+        // is a credential identity whether or not secure_mode is set, so a
+        // credential node never gets an empty shared secret synthesized for it.
+        // An explicitly empty secret means credential mode with secure_mode.
+        let secure_mode_enabled = config
+            .get_secure_mode()
+            .map(|sm| sm.enabled)
+            .unwrap_or(false);
         let is_credential = has_network_identity
-            && config
-                .get_secure_mode()
-                .map(|sm| sm.enabled)
-                .unwrap_or(false)
-            && old_ns
-                .network_secret
-                .as_deref()
-                .is_none_or(|s| s.is_empty());
+            && match old_ns.network_secret.as_deref() {
+                None => true,
+                Some(secret) => secure_mode_enabled && secret.is_empty(),
+            };
 
         if is_credential {
             config.set_network_identity(NetworkIdentity::new_credential(old_ns.network_name));
@@ -1377,6 +1380,38 @@ enabled = true
         let identity = config.get_network_identity();
         assert_eq!(identity.network_name, "credential-network");
         assert_eq!(identity.network_secret, None);
+    }
+
+    #[test]
+    fn toml_config_without_network_secret_preserves_credential_identity() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "credential-network"
+"#,
+        )
+        .unwrap();
+
+        let identity = config.get_network_identity();
+        assert_eq!(identity.network_name, "credential-network");
+        assert!(identity.network_secret.is_none());
+        assert!(identity.network_secret_digest.is_none());
+    }
+
+    #[test]
+    fn explicit_empty_network_secret_without_secure_mode_stays_a_shared_secret() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "open-network"
+network_secret = ""
+"#,
+        )
+        .unwrap();
+
+        let identity = config.get_network_identity();
+        assert_eq!(identity.network_secret.as_deref(), Some(""));
+        assert!(identity.network_secret_digest.is_some());
     }
 
     #[cfg(feature = "config-write")]
