@@ -396,4 +396,142 @@ mod tests {
         };
         assert!(proof.verify_credential_hmac_with_bytes(&extracted, secret));
     }
+
+    /// `RoutePeerInfo` as a 2.6.3 node knows it: this schema without the Giga
+    /// fields above 1000. The fields 2.6.3 has are numbered as here.
+    fn route_peer_info_263() -> prost_reflect::MessageDescriptor {
+        let mut set =
+            prost_types::FileDescriptorSet::decode(easytier_proto::ALL_DESCRIPTOR_BYTES).unwrap();
+        for file in set
+            .file
+            .iter_mut()
+            .filter(|file| file.package() == "peer_rpc")
+        {
+            for message in &mut file.message_type {
+                if message.name() == "RoutePeerInfo" {
+                    message.field.retain(|field| field.number() < 1000);
+                }
+            }
+        }
+        let pool = prost_reflect::DescriptorPool::decode(set.encode_to_vec().as_slice()).unwrap();
+
+        // The typed `PeerFeatureFlag` below stands in for 2.6.3's, which has
+        // fields 1-11: decoding it drops any other nested field, as 2.6.3 does.
+        let feature_flag = pool.get_message_by_name("common.PeerFeatureFlag").unwrap();
+        assert_eq!(
+            feature_flag
+                .fields()
+                .map(|field| field.number())
+                .collect::<Vec<_>>(),
+            (1..=11).collect::<Vec<_>>()
+        );
+        pool.get_message_by_name("peer_rpc.RoutePeerInfo").unwrap()
+    }
+
+    /// Copied from 2.6.3 (1fd1befc) `easytier/src/peers/peer_ospf_route.rs:120-128`.
+    /// 2.6.3 takes the descriptor from its typed `RoutePeerInfo`; here it comes
+    /// from `raw`, which carries the 2.6.3 schema.
+    fn patch_raw_from_info(
+        raw: &mut prost_reflect::DynamicMessage,
+        info: &RoutePeerInfo,
+        fields: &[&str],
+    ) {
+        let mut decoded_raw = prost_reflect::DynamicMessage::new(raw.descriptor());
+        decoded_raw.transcode_from(info).unwrap();
+        for field_name in fields {
+            if let Some(value) = decoded_raw.get_field_by_name(field_name) {
+                raw.set_field_by_name(field_name, value.into_owned());
+            }
+        }
+    }
+
+    /// The bytes a 2.6.3 node forwards for a credential sender's route info
+    /// (the sender check at `peer_ospf_route.rs:3494`), following
+    /// `extract_credential_peer_info` (:3445-3470) for a credential without
+    /// allowed proxy CIDRs. 2.6.3 holds the info both typed and as a
+    /// `DynamicMessage`; only the typed `proxy_cidrs` and `feature_flag` reach
+    /// the forwarded bytes, so this schema's typed `RoutePeerInfo` stands in.
+    fn relay_credential_info_through_263(bytes: &[u8]) -> Vec<u8> {
+        let mut info = RoutePeerInfo::decode(bytes).unwrap();
+        let mut raw_info =
+            prost_reflect::DynamicMessage::decode(route_peer_info_263(), bytes).unwrap();
+        info.proxy_cidrs.clear();
+        // SyncedRouteInfo::mark_credential_peer(&mut info, true)
+        let mut feature_flag = info.feature_flag.unwrap_or_default();
+        feature_flag.is_credential_peer = true;
+        info.feature_flag = Some(feature_flag);
+        patch_raw_from_info(&mut raw_info, &info, &["proxy_cidrs", "feature_flag"]);
+        raw_info.encode_to_vec()
+    }
+
+    #[test]
+    fn giga_bits_survive_a_263_node_relaying_a_credential_peer() {
+        let info = RoutePeerInfo {
+            peer_id: 7,
+            proxy_cidrs: vec!["10.9.0.0/16".to_owned()],
+            feature_flag: Some(PeerFeatureFlag {
+                avoid_relay_data: true,
+                ..Default::default()
+            }),
+            supports_faketcp_punch: true,
+            drops_relay_data: true,
+            ..Default::default()
+        };
+
+        let relayed = relay_credential_info_through_263(&info.encode_to_vec());
+        let relayed = RoutePeerInfo::decode(relayed.as_slice()).unwrap();
+
+        // The 2.6.3 patch ran: the CIDRs went and the credential mark came in.
+        assert!(relayed.proxy_cidrs.is_empty());
+        let flags = relayed.feature_flag.unwrap();
+        assert!(flags.is_credential_peer);
+        assert!(flags.avoid_relay_data);
+        // The top-level Giga fields came through it.
+        assert!(relayed.supports_faketcp_punch);
+        assert!(relayed.drops_relay_data);
+    }
+
+    #[test]
+    fn old_nested_giga_bits_were_lost_by_a_263_node() {
+        // The old placement inside `feature_flag`, now reserved there.
+        const OLD_DROPS_RELAY_DATA_TAG: u32 = 12;
+        const OLD_SUPPORTS_FAKETCP_PUNCH_TAG: u32 = 1001;
+        let mut feature_flag = PeerFeatureFlag {
+            avoid_relay_data: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        feature_flag.extend(encoded_varint_field(OLD_DROPS_RELAY_DATA_TAG, 1));
+        feature_flag.extend(encoded_varint_field(OLD_SUPPORTS_FAKETCP_PUNCH_TAG, 1));
+        let mut raw = RoutePeerInfo {
+            peer_id: 7,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        raw.extend(encoded_length_delimited_field(
+            ROUTE_PEER_INFO_FEATURE_FLAG_TAG,
+            &feature_flag,
+        ));
+        let old_bits = |message: &[u8]| {
+            let nested =
+                merged_length_delimited_field(message, ROUTE_PEER_INFO_FEATURE_FLAG_TAG).unwrap();
+            [OLD_DROPS_RELAY_DATA_TAG, OLD_SUPPORTS_FAKETCP_PUNCH_TAG]
+                .map(|tag| !encoded_fields(&nested, tag).is_empty())
+        };
+        assert_eq!(old_bits(&raw), [true, true]);
+
+        // A 2.7.1 node keeps them when it relays a credential peer ...
+        let patched = patch_credential_route_peer_info(&Bytes::from(raw.clone()), &[]).unwrap();
+        assert_eq!(old_bits(&patched), [true, true]);
+
+        // ... a 2.6.3 node drops both, though the rest of its patch holds.
+        let relayed = relay_credential_info_through_263(&raw);
+        assert_eq!(old_bits(&relayed), [false, false]);
+        let flags = RoutePeerInfo::decode(relayed.as_slice())
+            .unwrap()
+            .feature_flag
+            .unwrap();
+        assert!(flags.is_credential_peer);
+        assert!(flags.avoid_relay_data);
+    }
 }
