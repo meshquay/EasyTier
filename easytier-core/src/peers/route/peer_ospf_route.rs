@@ -34,6 +34,7 @@ use tokio::{
 use crate::{
     config::PeerId,
     config::peers::PeerGroupIdentity,
+    connectivity::hole_punch::PeerWarnLimiter,
     foundation::small_map_shard_amount,
     peers::{
         PeerPacketFilter,
@@ -928,6 +929,14 @@ struct SyncedRouteInfo {
     // reachability, but excluded from forwarding until owner election selects them.
     suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
 
+    // Giga (RS-1): route entries skipped as duplicated peer ids, and one
+    // WARN per sender and interval.
+    duplicate_id_entries_skipped: AtomicU64,
+    duplicate_id_warns: PeerWarnLimiter,
+    // Giga (RS-1): incoming connection rows for this node's own id that
+    // claimed a newer version (every such row is skipped).
+    own_conn_info_skipped: AtomicU64,
+
     version: AtomicVersion,
 }
 
@@ -1342,6 +1351,22 @@ impl SyncedRouteInfo {
             .unwrap_or_default()
     }
 
+    /// Whether `info`, received from `dst_peer_id`, may be installed.
+    ///
+    /// Giga (RS-1): a sender's body is its own word, so a member can forge any
+    /// entry in it.
+    /// - This node is the only source of its own entry, and an honest
+    ///   neighbour never sends it back (a sync skips the destination's own
+    ///   entry), so every copy is skipped. One under another route id with a
+    ///   newer version used to panic ("my peer id is duplicated"; the release
+    ///   build aborts), and one under the real route id with a higher version
+    ///   replaced this node's entry and was passed on.
+    /// - An older entry of the sender's id under another route id failed the
+    ///   whole batch with `DuplicatePeerId`, which makes the sender panic. It
+    ///   is skipped too.
+    ///
+    /// A skipped entry that claims another instance or a newer version is
+    /// counted, with one WARN per sender and interval.
     fn check_duplicate_peer_id(
         &self,
         my_peer_id: PeerId,
@@ -1349,31 +1374,42 @@ impl SyncedRouteInfo {
         dst_peer_id: PeerId,
         dst_peer_route_id: Option<u64>,
         info: &RoutePeerInfo,
-    ) -> Result<(), Error> {
-        // 1. check if we are duplicated.
-        if info.peer_id == my_peer_id {
-            if info.peer_route_id != my_peer_route_id
-                && info.version > self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // if dst peer send to us with higher version info of my peer, our peer id is duplicated
-                // TODO: handle this better. restart peer manager?
-                panic!("my peer id is duplicated");
-                // return Err(Error::DuplicatePeerId);
+    ) -> bool {
+        let duplicated = if info.peer_id == my_peer_id {
+            // Never installed; worth a warning when it claims another instance
+            // or a newer version.
+            let suspicious = info.peer_route_id != my_peer_route_id
+                || info.version > self.get_peer_info_version_with_default(info.peer_id);
+            if !suspicious {
+                return false;
             }
+            true
         } else if info.peer_id == dst_peer_id {
-            let Some(dst_peer_route_id) = dst_peer_route_id else {
-                return Ok(());
-            };
-
-            if dst_peer_route_id != info.peer_route_id
-                && info.version < self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // if dst peer send to us with lower version info of dst peer, dst peer id is duplicated
-                return Err(Error::DuplicatePeerId);
-            }
+            // An older entry of the sender's id from another instance.
+            dst_peer_route_id.is_some_and(|dst_peer_route_id| {
+                dst_peer_route_id != info.peer_route_id
+                    && info.version < self.get_peer_info_version_with_default(info.peer_id)
+            })
+        } else {
+            false
+        };
+        if !duplicated {
+            return true;
         }
-
-        Ok(())
+        let skipped = self
+            .duplicate_id_entries_skipped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if self.duplicate_id_warns.allow(dst_peer_id) {
+            tracing::warn!(
+                sender = dst_peer_id,
+                entry_peer_id = info.peer_id,
+                claims_this_node = info.peer_id == my_peer_id,
+                skipped,
+                "route entry with a duplicated peer id skipped"
+            );
+        }
+        false
     }
 
     fn update_peer_infos(
@@ -1388,7 +1424,7 @@ impl SyncedRouteInfo {
         for (idx, route_info) in peer_infos.iter().enumerate() {
             let mut route_info = route_info.clone();
             let raw_route_info = &raw_peer_infos[idx];
-            self.check_duplicate_peer_id(
+            if !self.check_duplicate_peer_id(
                 my_peer_id,
                 my_peer_route_id,
                 dst_peer_id,
@@ -1401,7 +1437,9 @@ impl SyncedRouteInfo {
                     None
                 },
                 &route_info,
-            )?;
+            ) {
+                continue;
+            }
 
             let mut guard = self.peer_infos.write();
             // time between peers may not be synchronized, so update last_update to local now.
@@ -1423,11 +1461,40 @@ impl SyncedRouteInfo {
         Ok(())
     }
 
+    /// Installs a row of connection info that `sender` sent.
+    ///
+    /// Giga (RS-1): this node is the only source of its own adjacency, so
+    /// every incoming row for `my_peer_id` is skipped. A forged one at a newer
+    /// version used to replace it and be passed on, and it outlived the next
+    /// refresh (that wraps the version to 0, and version 0 is never sent): the
+    /// network saw this node connected to nobody for as long as it ran. A
+    /// newer one is counted and warned about (rate limited per sender).
     fn update_conn_info_one_peer(
         &self,
+        my_peer_id: PeerId,
+        sender: PeerId,
         peer_id_version: &PeerIdVersion,
         connected_peers: BTreeSet<PeerId>,
     ) -> bool {
+        if peer_id_version.peer_id == my_peer_id {
+            let newer = self
+                .conn_map
+                .read()
+                .get(&my_peer_id)
+                .is_none_or(|old| peer_id_version.version > old.version.get());
+            if newer {
+                let skipped = self.own_conn_info_skipped.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.duplicate_id_warns.allow(sender) {
+                    tracing::warn!(
+                        sender,
+                        version = peer_id_version.version,
+                        skipped,
+                        "connection info for this node's own id skipped"
+                    );
+                }
+            }
+            return false;
+        }
         let mut guard = self.conn_map.write();
         if guard
             .get_mut(&peer_id_version.peer_id)
@@ -1447,7 +1514,12 @@ impl SyncedRouteInfo {
         false
     }
 
-    fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
+    fn update_conn_info_with_bitmap(
+        &self,
+        my_peer_id: PeerId,
+        sender: PeerId,
+        conn_bitmap: &RouteConnBitmap,
+    ) {
         self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
 
         let mut need_inc_version = false;
@@ -1455,14 +1527,24 @@ impl SyncedRouteInfo {
         for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
             let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
             self.fill_empty_peer_info(&connceted_peers);
-            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
+            need_inc_version |= self.update_conn_info_one_peer(
+                my_peer_id,
+                sender,
+                peer_id_version,
+                connceted_peers,
+            );
         }
         if need_inc_version {
             self.version.inc();
         }
     }
 
-    fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
+    fn update_conn_info_with_list(
+        &self,
+        my_peer_id: PeerId,
+        sender: PeerId,
+        conn_peer_list: &RouteConnPeerList,
+    ) {
         let mut need_inc_version = false;
 
         for peer_conn_info in &conn_peer_list.peer_conn_infos {
@@ -1473,20 +1555,25 @@ impl SyncedRouteInfo {
                 peer_conn_info.connected_peer_ids.iter().copied().collect();
 
             self.fill_empty_peer_info(&connected_peers);
-            need_inc_version |= self.update_conn_info_one_peer(&peer_id_version, connected_peers);
+            need_inc_version |= self.update_conn_info_one_peer(
+                my_peer_id,
+                sender,
+                &peer_id_version,
+                connected_peers,
+            );
         }
         if need_inc_version {
             self.version.inc();
         }
     }
 
-    fn update_conn_info(&self, conn_info: &ConnInfo) {
+    fn update_conn_info(&self, my_peer_id: PeerId, sender: PeerId, conn_info: &ConnInfo) {
         match conn_info {
             ConnInfo::ConnBitmap(conn_bitmap) => {
-                self.update_conn_info_with_bitmap(conn_bitmap);
+                self.update_conn_info_with_bitmap(my_peer_id, sender, conn_bitmap);
             }
             ConnInfo::ConnPeerList(conn_peer_list) => {
-                self.update_conn_info_with_list(conn_peer_list);
+                self.update_conn_info_with_list(my_peer_id, sender, conn_peer_list);
             }
         }
     }
@@ -2454,6 +2541,9 @@ impl PeerRouteServiceImpl {
                 suppressed_non_reusable_credential_peers: DashMap::with_shard_amount(
                     small_map_shard_amount(),
                 ),
+                duplicate_id_entries_skipped: AtomicU64::new(0),
+                duplicate_id_warns: PeerWarnLimiter::default(),
+                own_conn_info_skipped: AtomicU64::new(0),
                 version: AtomicVersion::new(),
             },
             public_ipv6_service: std::sync::Mutex::new(Weak::new()),
@@ -3481,6 +3571,24 @@ impl PeerRouteServiceImpl {
         route_peer_wire::encode_sync_route_request(req, &infos)
     }
 
+    /// Giga (RS-1): `dst_peer_id` answered a route sync with
+    /// `DuplicatePeerId`. A non-public node used to panic on it, and the
+    /// release build aborts on panic. The reply is the peer's word only and
+    /// any neighbour can send it, so it is logged (one WARN per peer and
+    /// interval) and the sync is retried like any other failed sync.
+    fn on_duplicate_peer_id_reply(&self, dst_peer_id: PeerId, session: &SyncRouteSession) {
+        if self.synced_route_info.duplicate_id_warns.allow(dst_peer_id) {
+            tracing::warn!(
+                my_peer_id = self.my_peer_id,
+                dst_peer_id,
+                "peer reports a duplicated peer id; ignored"
+            );
+        }
+        session
+            .need_sync_initiator_info
+            .store(true, Ordering::Relaxed);
+    }
+
     async fn sync_route_with_peer(
         &self,
         dst_peer_id: PeerId,
@@ -3608,9 +3716,7 @@ impl PeerRouteServiceImpl {
                             "stale non-initiator route sync rejected"
                         );
                     } else if err == Error::DuplicatePeerId as i32 {
-                        if !self.context.feature_flags().is_public_server {
-                            panic!("duplicate peer id");
-                        }
+                        self.on_duplicate_peer_id_reply(dst_peer_id, &session);
                     } else {
                         tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");
                         session
@@ -4181,7 +4287,11 @@ impl RouteSessionManager {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
             if accept_conn_info {
-                service_impl.synced_route_info.update_conn_info(conn_info);
+                service_impl.synced_route_info.update_conn_info(
+                    my_peer_id,
+                    from_peer_id,
+                    conn_info,
+                );
                 session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
                 accepted_conn_info = Some(conn_info);
                 need_update_route_table = true;
@@ -5618,7 +5728,7 @@ mod tests {
         install_conn_row(&list_receiver, 1, [2]);
         list_receiver
             .synced_route_info
-            .update_conn_info_with_list(&peer_list);
+            .update_conn_info_with_list(2, 1, &peer_list);
         assert!(
             list_receiver
                 .synced_route_info
@@ -5639,7 +5749,7 @@ mod tests {
         install_conn_row(&bitmap_receiver, 1, [2]);
         bitmap_receiver
             .synced_route_info
-            .update_conn_info_with_bitmap(&bitmap);
+            .update_conn_info_with_bitmap(2, 1, &bitmap);
         assert!(
             bitmap_receiver
                 .synced_route_info
@@ -5943,7 +6053,7 @@ mod tests {
             }],
         }
         .into();
-        service.synced_route_info.update_conn_info(&conn_info);
+        service.synced_route_info.update_conn_info(1, 2, &conn_info);
         assert_eq!(
             service.collect_missing_peer_ids(&session, Some(&conn_info), false, &[4]),
             (vec![2, 3], vec![3])
@@ -5979,7 +6089,7 @@ mod tests {
             }],
         }
         .into();
-        service.synced_route_info.update_conn_info(&conn_info);
+        service.synced_route_info.update_conn_info(1, 2, &conn_info);
         service.update_route_table();
         let session = SyncRouteSession::new(1, 2);
         let (missing_peer_ids, missing_conn_peer_ids) =
@@ -6477,6 +6587,260 @@ mod tests {
         }
 
         route.stop().await;
+    }
+
+    /// A route sync request from `my_peer_id` carrying `peer_infos`, with
+    /// the raw bytes the server reads and the transport-proved sender.
+    fn route_sync_call(
+        authenticated: Option<PeerId>,
+        my_peer_id: PeerId,
+        peer_infos: Vec<RoutePeerInfo>,
+    ) -> (BaseController, SyncRouteInfoRequest) {
+        let request = SyncRouteInfoRequest {
+            my_peer_id,
+            my_session_id: 1,
+            is_initiator: true,
+            peer_infos: Some(RoutePeerInfos { items: peer_infos }),
+            ..Default::default()
+        };
+        let mut ctrl = BaseController::default();
+        ctrl.set_raw_input(request.encode_to_vec().into());
+        ctrl.set_authenticated_peer_id(authenticated);
+        (ctrl, request)
+    }
+
+    fn stored_route_info(route: &PeerRoute, peer_id: PeerId) -> Option<RoutePeerInfo> {
+        route
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&peer_id)
+            .cloned()
+    }
+
+    /// Giga (RS-1, items 1 and 2): admin neighbour 2's batch carries an entry
+    /// that claims this node's own id under another route id with the highest
+    /// version, which panicked the receiver ("my peer id is duplicated"; the
+    /// release build aborts). It is skipped and counted, and the rest of the
+    /// batch is installed. Then 2 sends an older entry of its own id under
+    /// another route id, which used to fail the batch with `DuplicatePeerId`
+    /// (the reply that panics a 2.6.3 sender): it is skipped too, and the
+    /// node keeps serving syncs.
+    #[tokio::test]
+    async fn forged_duplicate_id_entries_are_skipped_without_a_panic() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let my_peer_id = route.service_impl.my_peer_id;
+        let my_route_id = route.service_impl.my_peer_route_id;
+        let skipped = || {
+            route
+                .service_impl
+                .synced_route_info
+                .duplicate_id_entries_skipped
+                .load(Ordering::Relaxed)
+        };
+
+        let forged = RoutePeerInfo {
+            peer_id: my_peer_id,
+            peer_route_id: my_route_id.wrapping_add(1),
+            version: u32::MAX,
+            ..Default::default()
+        };
+        let sender = RoutePeerInfo {
+            peer_id: 2,
+            peer_route_id: 200,
+            version: 5,
+            ..Default::default()
+        };
+        let other = RoutePeerInfo {
+            peer_id: 3,
+            version: 1,
+            ..Default::default()
+        };
+        let (ctrl, request) = route_sync_call(None, 2, vec![forged, sender, other]);
+        let response = route
+            .session_mgr
+            .sync_route_info(ctrl, request)
+            .await
+            .unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(skipped(), 1);
+        assert!(
+            stored_route_info(&route, my_peer_id)
+                .is_none_or(|info| info.peer_route_id == my_route_id && info.version != u32::MAX)
+        );
+        assert_eq!(stored_route_info(&route, 2).unwrap().version, 5);
+        assert_eq!(stored_route_info(&route, 3).unwrap().version, 1);
+
+        let older_twin = RoutePeerInfo {
+            peer_id: 2,
+            peer_route_id: 201,
+            version: 4,
+            ..Default::default()
+        };
+        let newer_other = RoutePeerInfo {
+            peer_id: 3,
+            version: 2,
+            ..Default::default()
+        };
+        let (ctrl, request) = route_sync_call(None, 2, vec![older_twin, newer_other]);
+        let response = route
+            .session_mgr
+            .sync_route_info(ctrl, request)
+            .await
+            .unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(skipped(), 2);
+        let stored = stored_route_info(&route, 2).unwrap();
+        assert_eq!((stored.peer_route_id, stored.version), (200, 5));
+        assert_eq!(stored_route_info(&route, 3).unwrap().version, 2);
+
+        route.stop().await;
+    }
+
+    /// Giga (RS-1, FT-R should-fix 1): a member sends this node's own entry
+    /// under its real route id, at version `u32::MAX`, with its own key and
+    /// CIDRs. It used to replace the node's entry and be passed on (and the
+    /// node's next refresh wraps the version to 0). Every copy of the node's
+    /// own entry is skipped now: the stored entry and the raw bytes that are
+    /// forwarded stay as they were.
+    #[tokio::test]
+    async fn own_entry_with_the_real_route_id_and_top_version_is_skipped() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let my_peer_id = route.service_impl.my_peer_id;
+        let my_route_id = route.service_impl.my_peer_route_id;
+        route.service_impl.update_my_peer_info();
+        let own_before = stored_route_info(&route, my_peer_id).expect("own entry");
+        assert_eq!(own_before.peer_route_id, my_route_id);
+        let raw_before = |route: &PeerRoute| {
+            route
+                .service_impl
+                .synced_route_info
+                .raw_peer_infos
+                .get(&my_peer_id)
+                .map(|raw| raw.clone())
+        };
+        let raw_own_before = raw_before(&route);
+
+        let forged = RoutePeerInfo {
+            peer_id: my_peer_id,
+            peer_route_id: my_route_id,
+            version: u32::MAX,
+            noise_static_pubkey: vec![0xee; 32],
+            proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
+            ..Default::default()
+        };
+        let (ctrl, request) = route_sync_call(None, 2, vec![forged]);
+        let response = route
+            .session_mgr
+            .sync_route_info(ctrl, request)
+            .await
+            .unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(stored_route_info(&route, my_peer_id), Some(own_before));
+        assert_eq!(raw_before(&route), raw_own_before);
+        assert_eq!(
+            route
+                .service_impl
+                .synced_route_info
+                .duplicate_id_entries_skipped
+                .load(Ordering::Relaxed),
+            1
+        );
+        route.stop().await;
+    }
+
+    /// Giga (RS-1, FT-R Branch 19 update): a member sends this node's own
+    /// connection row at version `u32::MAX` with no connected peers. It used
+    /// to replace the node's adjacency and be passed on, so the network saw
+    /// the node connected to nobody. The row is skipped: the stored own
+    /// connection info and the row this node sends on stay as they were.
+    #[tokio::test]
+    async fn forged_own_conn_info_at_top_version_is_skipped() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let service: &PeerRouteServiceImpl = &route.service_impl;
+        let my_peer_id = service.my_peer_id;
+        // The node's own infos, as it publishes them (connected to peer 2).
+        assert!(service.update_my_infos().await);
+        let own_before = service
+            .synced_route_info
+            .get_connected_peers::<BTreeSet<_>>(my_peer_id)
+            .unwrap();
+        let own_row = |service: &PeerRouteServiceImpl| {
+            let session = SyncRouteSession::new(my_peer_id, 3);
+            let mut estimated_size = 0;
+            service
+                .build_conn_peer_list(&session, &mut estimated_size)
+                .and_then(|list| {
+                    list.peer_conn_infos
+                        .into_iter()
+                        .find(|info| info.peer_id.is_some_and(|id| id.peer_id == my_peer_id))
+                })
+        };
+        let sent_before = own_row(service);
+        assert!(sent_before.is_some());
+
+        let forged: ConnInfo = RouteConnPeerList {
+            peer_conn_infos: vec![PeerConnInfo {
+                peer_id: Some(PeerIdVersion {
+                    peer_id: my_peer_id,
+                    version: u32::MAX,
+                }),
+                connected_peer_ids: vec![],
+            }],
+        }
+        .into();
+        let request = SyncRouteInfoRequest {
+            my_peer_id: 2,
+            my_session_id: 1,
+            is_initiator: true,
+            conn_info: Some(forged),
+            ..Default::default()
+        };
+        let mut ctrl = BaseController::default();
+        ctrl.set_raw_input(request.encode_to_vec().into());
+        let response = route
+            .session_mgr
+            .sync_route_info(ctrl, request)
+            .await
+            .unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(
+            service
+                .synced_route_info
+                .get_connected_peers::<BTreeSet<_>>(my_peer_id)
+                .unwrap(),
+            own_before
+        );
+        assert_eq!(own_row(service), sent_before);
+        assert_eq!(
+            service
+                .synced_route_info
+                .own_conn_info_skipped
+                .load(Ordering::Relaxed),
+            1
+        );
+        route.stop().await;
+    }
+
+    /// Giga (RS-1, item 1): a `DuplicatePeerId` reply to this node's route
+    /// sync panicked every non-public node. It is logged and the sync is
+    /// marked for a retry, as for any failed sync.
+    #[test]
+    fn duplicate_peer_id_reply_is_logged_and_retried_without_a_panic() {
+        let service_impl = test_service_impl(1);
+        assert!(!service_impl.context.feature_flags().is_public_server);
+        let session = service_impl.get_or_create_session(2);
+        session
+            .need_sync_initiator_info
+            .store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            service_impl.on_duplicate_peer_id_reply(2, &session);
+        }
+        assert!(session.need_sync_initiator_info.load(Ordering::Relaxed));
     }
 
     #[test]
