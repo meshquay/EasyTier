@@ -40,7 +40,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
-        self.list_route_snapshots()
+        let candidates: Vec<UdpPunchCandidate> = self
+            .list_route_snapshots()
             .await
             .into_iter()
             .filter_map(|route| {
@@ -68,7 +69,17 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
-            .collect()
+            .collect();
+        // Giga (S3): a peer's UDP punch RPCs refuse a caller without the
+        // hole-punch entitlement (`hole_punch_caller_entitled`), so this node
+        // does not start UDP punching toward such a peer either.
+        let mut entitled = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if PeerManagerCore::check_hole_punch_entitlement(self, candidate.peer_id).await {
+                entitled.push(candidate);
+            }
+        }
+        entitled
     }
 
     /// The local half of the UDP fallback gate, the same test as the
@@ -260,12 +271,10 @@ mod tests {
     };
 
     /// Giga (S3): A and B are admins; credential peers C (unentitled) and D
-    /// (entitled) hang off B. A's TCP hole-punch candidates leave C out, so
-    /// neither a TCP nor a FakeTCP round is ever planned toward it.
-    #[tokio::test]
-    async fn tcp_punch_candidates_drop_unentitled_credential_peers() {
-        let a = start_admin(41).await;
-        let b = start_admin(42).await;
+    /// (entitled) hang off B, and A knows both. Returns A, B, C and D.
+    async fn admins_with_two_credential_peers(a_id: u8, b_id: u8) -> [Arc<PeerManagerCore>; 4] {
+        let a = start_admin(a_id).await;
+        let b = start_admin(b_id).await;
         let (unentitled, _) = start_credential_node(&b, &["ordinary"]).await;
         let (entitled, _) =
             start_credential_node(&b, &["ordinary", DIRECT_TCP_ENTITLEMENT_GROUP]).await;
@@ -304,8 +313,38 @@ mod tests {
         })
         .await;
         assert!(!a.check_hole_punch_entitlement(c_id).await);
+        [a, b, unentitled, entitled]
+    }
+
+    /// A's TCP hole-punch candidates leave C out, so neither a TCP nor a
+    /// FakeTCP round is ever planned toward it.
+    #[tokio::test]
+    async fn tcp_punch_candidates_drop_unentitled_credential_peers() {
+        let [a, b, unentitled, entitled] = admins_with_two_credential_peers(41, 42).await;
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
 
         let candidates: Vec<PeerId> = TcpHolePunchPeerSource::candidates(&*a)
+            .await
+            .into_iter()
+            .map(|candidate| candidate.peer_id)
+            .collect();
+        assert!(candidates.contains(&d_id), "{candidates:?}");
+        assert!(candidates.contains(&b.my_peer_id()), "{candidates:?}");
+        assert!(!candidates.contains(&c_id), "{candidates:?}");
+
+        for core in [a, b, unentitled, entitled] {
+            core.clear_resources().await;
+        }
+    }
+
+    /// A's UDP hole-punch candidates leave C out too: C's UDP punch RPCs
+    /// would refuse A's calls, and A never starts UDP punching toward it.
+    #[tokio::test]
+    async fn udp_punch_candidates_drop_unentitled_credential_peers() {
+        let [a, b, unentitled, entitled] = admins_with_two_credential_peers(43, 44).await;
+        let (c_id, d_id) = (unentitled.my_peer_id(), entitled.my_peer_id());
+
+        let candidates: Vec<PeerId> = UdpHolePunchPeerSource::candidates(&*a)
             .await
             .into_iter()
             .map(|candidate| candidate.peer_id)
