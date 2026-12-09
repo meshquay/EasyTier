@@ -185,6 +185,10 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
             .collect()
     }
 
+    async fn direct_tcp_entitled(&self, peer_id: PeerId) -> bool {
+        PeerManagerCore::check_direct_tcp_entitlement(self, peer_id).await
+    }
+
     fn rpc_stub(
         &self,
         dst_peer_id: PeerId,

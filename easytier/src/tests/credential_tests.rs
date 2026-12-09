@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use easytier_core::{
     foundation::stats::{LabelSet, LabelType, MetricName},
-    peers::credential_manager::CredentialCreateOptions,
+    peers::{
+        credential_manager::CredentialCreateOptions, peer_manager::DIRECT_TCP_ENTITLEMENT_GROUP,
+    },
     process_runtime::CoreProcessRuntime,
 };
 
@@ -43,6 +45,11 @@ use rstest::rstest;
 const PUBLIC_SERVER_NETWORK_NAME: &str = "__public_server__";
 const PUBLIC_SERVER_SHARED_SECRET: &str = "public-server-shared-secret";
 const NEED_P2P_ADMIN_NETWORK_NAME: &str = "need_p2p_credential_test_network";
+/// Giga: credential peers need the direct-TCP entitlement group for direct
+/// TCP and FakeTCP links.
+fn direct_tcp_groups() -> Vec<String> {
+    vec![DIRECT_TCP_ENTITLEMENT_GROUP.to_string()]
+}
 
 async fn generate_credential(
     admin: &Instance,
@@ -287,8 +294,14 @@ async fn create_credential_config(
     ipv4: &str,
     ipv6: &str,
 ) -> TomlConfigLoader {
-    let (_cred_id, cred_secret) =
-        generate_credential(admin_inst, vec![], false, vec![], Duration::from_secs(3600)).await;
+    let (_cred_id, cred_secret) = generate_credential(
+        admin_inst,
+        direct_tcp_groups(),
+        false,
+        vec![],
+        Duration::from_secs(3600),
+    )
+    .await;
 
     build_credential_config(
         admin_inst
@@ -581,7 +594,7 @@ async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
 
     let (_credential_a_id, credential_a_secret) = generate_credential_with_options(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec!["10.1.0.0/24".to_string()],
         Duration::from_secs(3600),
@@ -591,7 +604,7 @@ async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
     .await;
     let (_credential_b_id, credential_b_secret) = generate_credential_with_options(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -734,7 +747,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
 
     let (_credential_id, credential_secret) = generate_credential_with_options(
         &admin_inst,
-        Vec::new(),
+        direct_tcp_groups(),
         false,
         Vec::new(),
         Duration::from_secs(3600),
@@ -900,8 +913,27 @@ async fn create_generated_credential_config(
     ipv4: &str,
     ipv6: &str,
 ) -> (TomlConfigLoader, String) {
+    create_generated_credential_config_with_groups(
+        admin_inst,
+        direct_tcp_groups(),
+        inst_name,
+        ns,
+        ipv4,
+        ipv6,
+    )
+    .await
+}
+
+async fn create_generated_credential_config_with_groups(
+    admin_inst: &Instance,
+    groups: Vec<String>,
+    inst_name: &str,
+    ns: Option<&str>,
+    ipv4: &str,
+    ipv6: &str,
+) -> (TomlConfigLoader, String) {
     let (cred_id, cred_secret) =
-        generate_credential(admin_inst, vec![], false, vec![], Duration::from_secs(3600)).await;
+        generate_credential(admin_inst, groups, false, vec![], Duration::from_secs(3600)).await;
     let config = build_credential_config(
         admin_inst
             .get_global_ctx()
@@ -916,6 +948,30 @@ async fn create_generated_credential_config(
     );
 
     (config, cred_id)
+}
+
+/// Giga: for five seconds the credential peer stays out of the admin's routes
+/// and unreachable from it.
+async fn assert_direct_link_credential_rejected_stably(
+    network: &TestNetwork,
+    admin_inst: &Instance,
+    credential_peer_id: u32,
+    credential_ip: &str,
+    label: &str,
+) {
+    for _ in 0..5 {
+        let routes = admin_inst.get_core_instance().route_snapshots().await;
+        assert!(
+            !routes.iter().any(|r| r.peer_id == credential_peer_id),
+            "{label} should not appear in admin routes: {:?}",
+            routes.iter().map(|r| r.peer_id).collect::<Vec<_>>()
+        );
+        assert!(
+            !ping_test(network.namespace("ns_adm"), credential_ip, None).await,
+            "admin should not reach {label} over a denied direct link"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn wait_ping_reachability(src_ns: &str, dst_ip: &str, reachable: bool, timeout: Duration) {
@@ -1131,6 +1187,244 @@ async fn credential_basic_connectivity(#[case] pin_admin: bool) {
     drop_insts(vec![admin_inst, cred_inst]).await;
 }
 
+/// Giga: a credential with the direct-TCP entitlement group connects over TCP.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_requires_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_entitled_tcp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+
+    let cred_peer_id = cred_inst.peer_id();
+    wait_for_condition(
+        || async {
+            admin_inst
+                .get_core_instance()
+                .route_snapshots()
+                .await
+                .iter()
+                .any(|r| r.peer_id == cred_peer_id)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_ping_reachability(
+        network.namespace("ns_adm"),
+        "10.144.144.2",
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: a credential without the direct-TCP entitlement group is refused on
+/// a TCP link.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_denies_credential_without_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config_with_groups(
+        &admin_inst,
+        vec!["ordinary".to_string()],
+        "cred_unentitled_tcp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+
+    assert_direct_link_credential_rejected_stably(
+        &network,
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "unentitled credential",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: the entitlement gates every direct transport, not only TCP. A
+/// credential with the group joins over UDP.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_udp_requires_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_entitled_udp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("udp://10.1.1.1:11010".parse().unwrap());
+
+    let cred_peer_id = cred_inst.peer_id();
+    wait_for_condition(
+        || async {
+            admin_inst
+                .get_core_instance()
+                .route_snapshots()
+                .await
+                .iter()
+                .any(|r| r.peer_id == cred_peer_id)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_ping_reachability(
+        network.namespace("ns_adm"),
+        "10.144.144.2",
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: a credential without the entitlement group is refused on a UDP link
+/// too (Giga's 2.6.3 fork gated only TCP).
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_udp_denies_credential_without_entitlement_group() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, _cred_id) = create_generated_credential_config_with_groups(
+        &admin_inst,
+        vec!["ordinary".to_string()],
+        "cred_unentitled_udp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("udp://10.1.1.1:11010".parse().unwrap());
+
+    assert_direct_link_credential_rejected_stably(
+        &network,
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "unentitled credential over UDP",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
+/// Giga: a credential revoked before its first connection is refused on a
+/// TCP link even though it carried the entitlement group.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_direct_tcp_denies_revoked_credential_before_first_connection() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let admin_config = create_admin_config(
+        "admin",
+        Some(network.namespace("ns_adm")),
+        "10.144.144.1",
+        "fd00::1/64",
+    );
+    let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin_inst.run().await.unwrap();
+
+    let (cred_config, cred_id) = create_generated_credential_config(
+        &admin_inst,
+        "cred_revoked_tcp",
+        Some(network.namespace("ns_c1")),
+        "10.144.144.2",
+        "fd00::2/64",
+    )
+    .await;
+    assert!(
+        admin_inst
+            .get_core_instance()
+            .revoke_credential(&cred_id)
+            .unwrap(),
+        "credential should be revoked before the first TCP connection"
+    );
+
+    let mut cred_inst = Instance::new_with_process_runtime(cred_config, process_runtime.clone());
+    cred_inst.run().await.unwrap();
+    cred_inst.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+
+    assert_direct_link_credential_rejected_stably(
+        &network,
+        &admin_inst,
+        cred_inst.peer_id(),
+        "10.144.144.2",
+        "revoked credential",
+    )
+    .await;
+
+    drop_insts(vec![admin_inst, cred_inst]).await;
+}
+
 /// A credential node must reject an admin whose Noise key does not match its pin.
 #[tokio::test]
 #[serial_test::serial]
@@ -1226,7 +1520,7 @@ async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
     // C has configurable allow_relay
     let (_cred_a_id, cred_a_secret) = generate_credential(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -1235,7 +1529,7 @@ async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
 
     let (_cred_b_id, cred_b_secret) = generate_credential(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -1244,7 +1538,7 @@ async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
 
     let (_cred_c_id, cred_c_secret) = generate_credential(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         allow_relay,
         vec![],
         Duration::from_secs(3600),
@@ -1540,7 +1834,7 @@ async fn prefer_peer_relay_uses_forwarded_coverage_across_two_admins() {
 
     let (_, relay_secret) = generate_credential(
         &admin_a_inst,
-        vec![],
+        direct_tcp_groups(),
         true,
         vec![],
         Duration::from_secs(3600),
@@ -1548,7 +1842,7 @@ async fn prefer_peer_relay_uses_forwarded_coverage_across_two_admins() {
     .await;
     let (_, target_secret) = generate_credential(
         &admin_a_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -1556,7 +1850,7 @@ async fn prefer_peer_relay_uses_forwarded_coverage_across_two_admins() {
     .await;
     let (_, source_secret) = generate_credential(
         &admin_a_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -1977,7 +2271,7 @@ async fn credential_revocation_propagates() {
     // Generate credential on admin
     let (cred_id, cred_secret) = generate_credential(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -2101,7 +2395,7 @@ async fn credential_non_reusable_allows_only_one_peer() {
 
     let (_cred_id, cred_secret) = generate_credential_with_options(
         &admin_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
@@ -2694,7 +2988,7 @@ async fn credential_non_reusable_across_two_admins_allows_only_one_peer() {
 
     let (_cred_id, cred_secret) = generate_credential_with_options(
         &admin_a_inst,
-        vec![],
+        direct_tcp_groups(),
         false,
         vec![],
         Duration::from_secs(3600),
