@@ -80,6 +80,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.proxy_forward_by_system = flags.proxy_forward_by_system;
     result.disable_encryption = flags.enable_encryption.map(|enabled| !enabled);
     result.disable_tcp_hole_punching = flags.disable_tcp_hole_punching;
+    result.enable_faketcp_hole_punching = flags.enable_faketcp_hole_punching;
     result.disable_udp_hole_punching = flags.disable_udp_hole_punching;
     result.disable_upnp = flags.disable_upnp;
     result.disable_relay_data = flags.disable_relay_data;
@@ -552,6 +553,7 @@ impl NetworkConfigExt for NetworkConfig {
             multi_thread: self.multi_thread,
             proxy_forward_by_system: self.proxy_forward_by_system,
             disable_tcp_hole_punching: self.disable_tcp_hole_punching,
+            enable_faketcp_hole_punching: self.enable_faketcp_hole_punching,
             disable_udp_hole_punching: self.disable_udp_hole_punching,
             disable_upnp: self.disable_upnp,
             disable_relay_data: self.disable_relay_data,
@@ -915,6 +917,27 @@ records = [
         NetworkConfig {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn faketcp_hole_punching_api_defaults_and_roundtrip() {
+        assert!(
+            !standalone_config()
+                .gen_config()
+                .unwrap()
+                .get_flags()
+                .enable_faketcp_hole_punching
+        );
+        for enabled in [false, true] {
+            let input = NetworkConfig {
+                enable_faketcp_hole_punching: Some(enabled),
+                ..standalone_config()
+            };
+            let config = input.gen_config().unwrap();
+            assert_eq!(config.get_flags().enable_faketcp_hole_punching, enabled);
+            let output = NetworkConfig::new_from_config(&config).unwrap();
+            assert_eq!(output.enable_faketcp_hole_punching, Some(enabled));
         }
     }
 
