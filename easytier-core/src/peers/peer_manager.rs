@@ -1518,6 +1518,12 @@ impl PeerManagerCore {
         self.context.flags().enable_faketcp_hole_punching
     }
 
+    pub(crate) fn faketcp_punch_options(
+        &self,
+    ) -> crate::connectivity::hole_punch::tcp::FakeTcpPunchOptions {
+        crate::connectivity::hole_punch::tcp::FakeTcpPunchOptions::from_flags(&self.context.flags())
+    }
+
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
         self.peers.clone()
     }
