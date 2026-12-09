@@ -310,6 +310,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destination_plan_enforces_the_acl_on_the_first_packet_and_the_stream() {
+        use easytier_proto::acl::{Acl, AclV1, Action, Chain};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let acl = |action: Action| Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "forward".into(),
+                    chain_type: ChainType::Forward as i32,
+                    enabled: true,
+                    default_action: action as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+        let request = WrappedTcpDestinationRequest {
+            src: "10.20.0.2:40000".parse().unwrap(),
+            dst: "100.64.2.3:443".parse().unwrap(),
+            initial_packet_size: b"header".len(),
+        };
+        let runtime = destination_runtime("10.30.0.1", false);
+
+        let denied = Arc::new(AclFilter::new());
+        denied.reload_rules(Some(&acl(Action::Drop)));
+        let err = plan_wrapped_tcp_destination(
+            request,
+            &mapped_cidr_table(),
+            &runtime,
+            &TestGroupResolver,
+            denied,
+        )
+        .await
+        .err()
+        .expect("a denied first packet must not produce a plan");
+        assert!(err.to_string().contains("acl denied"));
+
+        let filter = Arc::new(AclFilter::new());
+        filter.reload_rules(Some(&acl(Action::Allow)));
+        let plan = plan_wrapped_tcp_destination(
+            request,
+            &mapped_cidr_table(),
+            &runtime,
+            &TestGroupResolver,
+            filter.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Once the ACL denies the flow, the proxied stream stops forwarding.
+        filter.reload_rules(Some(&acl(Action::Drop)));
+        let (mut client, proxy_src) = tokio::io::duplex(64);
+        let (proxy_dst, mut server) = tokio::io::duplex(64);
+        client.write_all(b"payload").await.unwrap();
+        let err = plan
+            .acl_handler
+            .copy_bidirection_with_acl(proxy_src, proxy_dst)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let mut forwarded = Vec::new();
+        server.read_to_end(&mut forwarded).await.unwrap();
+        assert!(forwarded.is_empty());
+    }
+
+    #[tokio::test]
     async fn destination_plan_denies_mapped_running_listener() {
         let mut runtime = destination_runtime("10.30.0.1", false);
         runtime.denied = Some("10.10.2.3:443".parse().unwrap());

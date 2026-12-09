@@ -12,6 +12,7 @@ use quanta::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
+    config::PeerId,
     packet::{
         PacketType, ZCPacket,
         ip::{
@@ -20,7 +21,28 @@ use crate::{
         },
     },
     peers::acl::processor::{AclProcessor, AclResult, AclStatKey, AclStatType, PacketInfo},
+    proto::peer_rpc::PeerIdentityType,
 };
+
+/// Returns the sending peer when its inbound packets must pass the
+/// source-IP ownership check (A09-BLOCK-001): only credential peers, known
+/// either from the direct connection's handshake identity or from the route
+/// feature flag they publish.
+pub(crate) async fn credential_source_peer_id(
+    direct_identity: Option<PeerIdentityType>,
+    route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
+    from_peer_id: PeerId,
+) -> Option<PeerId> {
+    if matches!(direct_identity, Some(PeerIdentityType::Credential)) {
+        return Some(from_peer_id);
+    }
+    let route_identity = route
+        .get_peer_info(from_peer_id)
+        .await
+        .and_then(|info| info.feature_flag)
+        .is_some_and(|flags| flags.is_credential_peer);
+    route_identity.then_some(from_peer_id)
+}
 
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO_REQUEST: u8 = 8;
@@ -305,20 +327,85 @@ impl AclFilter {
         }
     }
 
-    /// Common ACL processing logic
-    pub fn process_packet_with_acl(
+    /// Drops an inbound packet from a credential peer whose source IP is not
+    /// owned by that peer in the route table. `None` means the sender is not a
+    /// credential peer and is not checked here.
+    async fn verify_inbound_source_owner(
+        &self,
+        packet: &ZCPacket,
+        source_peer_id: Option<PeerId>,
+        route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
+    ) -> bool {
+        let Some(source_peer_id) = source_peer_id else {
+            return true;
+        };
+
+        // Only the IP header is needed here, so a truncated or unknown
+        // transport header cannot skip the check. A credential peer's data
+        // packet that is not IP at all has no owner and is dropped.
+        let Some(src_ip) = parse_ip_packet(packet.payload()).map(|parsed| parsed.src_ip) else {
+            tracing::warn!(
+                source_peer_id,
+                "ACL: dropping credential data packet without an IP header"
+            );
+            return false;
+        };
+
+        let Some(owner_peer_id) = route.get_peer_id_by_ip(&src_ip).await else {
+            tracing::warn!(
+                source_peer_id,
+                %src_ip,
+                "ACL: dropping credential packet with unowned source IP"
+            );
+            return false;
+        };
+
+        if owner_peer_id != source_peer_id {
+            tracing::warn!(
+                source_peer_id,
+                owner_peer_id,
+                %src_ip,
+                "ACL: dropping credential packet with forged source IP"
+            );
+            return false;
+        }
+
+        true
+    }
+
+    /// Common ACL processing logic.
+    ///
+    /// `source_peer_id` is the sending peer when it is a credential peer (see
+    /// [`credential_source_peer_id`]). Its inbound packets must carry a source
+    /// IP that the route table assigns to that peer; this check runs even when
+    /// no ACL is configured.
+    pub async fn process_packet_with_acl(
         &self,
         packet: &ZCPacket,
         is_in: bool,
+        source_peer_id: Option<PeerId>,
         my_ipv4: Option<Ipv4Addr>,
-        is_local_ipv6: impl Fn(Ipv6Addr) -> bool,
+        is_local_ipv6: impl Fn(Ipv6Addr) -> bool + Send,
         route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
     ) -> bool {
-        if !self.acl_enabled.load(Ordering::Relaxed) {
+        // The ownership check must not be skipped by the "no ACL" fast path.
+        if !self.acl_enabled.load(Ordering::Relaxed) && source_peer_id.is_none() {
             return true;
         }
 
         if packet.peer_manager_header().unwrap().packet_type != PacketType::Data as u8 {
+            return true;
+        }
+
+        if is_in
+            && !self
+                .verify_inbound_source_owner(packet, source_peer_id, route)
+                .await
+        {
+            return false;
+        }
+
+        if !self.acl_enabled.load(Ordering::Relaxed) {
             return true;
         }
 
@@ -709,7 +796,7 @@ mod tests {
         }
     }
 
-    fn assert_ipv6_unknown_payload_follows_acl(next_header: u8, payload: &[u8]) {
+    async fn assert_ipv6_unknown_payload_follows_acl(next_header: u8, payload: &[u8]) {
         let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let dst: Ipv6Addr = "2001:db8::2".parse().unwrap();
         let mut bytes = vec![0u8; 40];
@@ -758,10 +845,16 @@ mod tests {
                 }),
             }));
             assert_eq!(
-                filter.process_packet_with_acl(&packet, true, None, |ip| ip == dst, &TestRoute),
+                filter
+                    .process_packet_with_acl(&packet, true, None, None, |ip| ip == dst, &TestRoute)
+                    .await,
                 action == Action::Allow,
             );
-            assert!(filter.process_packet_with_acl(&packet, false, None, |_| false, &TestRoute));
+            assert!(
+                filter
+                    .process_packet_with_acl(&packet, false, None, None, |_| false, &TestRoute)
+                    .await
+            );
             assert!(filter.outbound_allow_records.is_empty());
         }
     }
@@ -776,12 +869,13 @@ mod tests {
             IPV6_FRAGMENT,
         ] {
             for len in [0, 1, 4, 7] {
-                assert_ipv6_unknown_payload_follows_acl(protocol, &vec![0; len]);
+                assert_ipv6_unknown_payload_follows_acl(protocol, &vec![0; len]).await;
             }
         }
         // The length field extends beyond the available option/AH header.
         for protocol in [IPV6_HOP_BY_HOP, IPV6_AUTHENTICATION] {
-            assert_ipv6_unknown_payload_follows_acl(protocol, &[IP_PROTO_UDP, 2, 0, 0, 0, 0, 0, 0]);
+            assert_ipv6_unknown_payload_follows_acl(protocol, &[IP_PROTO_UDP, 2, 0, 0, 0, 0, 0, 0])
+                .await;
         }
         // A second Fragment Header must not reach the global parse-failure path.
         assert_ipv6_unknown_payload_follows_acl(
@@ -804,13 +898,15 @@ mod tests {
                 0,
                 2,
             ],
-        );
+        )
+        .await;
         // A valid extension header followed by a truncated transport header.
         for protocol in [IP_PROTO_TCP, IP_PROTO_UDP] {
             assert_ipv6_unknown_payload_follows_acl(
                 IPV6_HOP_BY_HOP,
                 &[protocol, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34, 0x1f, 0x91],
-            );
+            )
+            .await;
         }
     }
 
@@ -821,7 +917,7 @@ mod tests {
                 let mut payload = vec![protocol, 0, 0, 8, 0, 0, 0, 1];
                 payload.extend_from_slice(&[0x12, 0x34, 0x1f, 0x91]);
                 payload.resize(8 + len, 0);
-                assert_ipv6_unknown_payload_follows_acl(IPV6_FRAGMENT, &payload);
+                assert_ipv6_unknown_payload_follows_acl(IPV6_FRAGMENT, &payload).await;
             }
         }
     }
@@ -860,5 +956,236 @@ mod tests {
         filter.reload_rules(None);
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
+    }
+
+    // Source-IP ownership (A09-BLOCK-001), ported from Giga ae2f368
+    // (easytier/src/peers/acl_filter.rs in 2.6.3).
+
+    struct OwnedIpRoute {
+        owned_ip: IpAddr,
+        owner_peer_id: crate::config::PeerId,
+        credential_peer_id: Option<crate::config::PeerId>,
+    }
+
+    impl OwnedIpRoute {
+        fn new(owned_ip: Ipv4Addr, owner_peer_id: crate::config::PeerId) -> Self {
+            Self {
+                owned_ip: IpAddr::V4(owned_ip),
+                owner_peer_id,
+                credential_peer_id: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::peers::route::Route for OwnedIpRoute {
+        async fn open(&self, _: crate::peers::route::RouteInterfaceBox) -> Result<u8, ()> {
+            Ok(0)
+        }
+        async fn close(&self) {}
+        async fn get_next_hop(&self, _: u32) -> Option<u32> {
+            None
+        }
+        async fn list_routes(&self) -> Vec<crate::proto::core_peer::peer::Route> {
+            vec![]
+        }
+        async fn list_proxy_cidrs(&self) -> std::collections::BTreeSet<cidr::Ipv4Cidr> {
+            Default::default()
+        }
+        async fn list_proxy_cidrs_v6(&self) -> std::collections::BTreeSet<cidr::Ipv6Cidr> {
+            Default::default()
+        }
+        async fn get_peer_id_by_ip(&self, ip: &IpAddr) -> Option<u32> {
+            (*ip == self.owned_ip).then_some(self.owner_peer_id)
+        }
+        async fn get_peer_info(
+            &self,
+            peer_id: u32,
+        ) -> Option<crate::proto::peer_rpc::RoutePeerInfo> {
+            (Some(peer_id) == self.credential_peer_id).then(|| {
+                crate::proto::peer_rpc::RoutePeerInfo {
+                    feature_flag: Some(crate::proto::common::PeerFeatureFlag {
+                        is_credential_peer: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            })
+        }
+        async fn get_peer_info_last_update_time(&self) -> Instant {
+            Instant::now()
+        }
+        fn get_peer_groups(&self, _: u32) -> Arc<Vec<String>> {
+            Arc::new(Vec::new())
+        }
+    }
+
+    fn ipv4_tcp_payload(src: Ipv4Addr, dst: Ipv4Addr) -> [u8; 40] {
+        let mut payload = [0u8; 40];
+        payload[0] = 0x45;
+        payload[2..4].copy_from_slice(&40u16.to_be_bytes());
+        payload[8] = 64;
+        payload[9] = IP_PROTO_TCP;
+        payload[12..16].copy_from_slice(&src.octets());
+        payload[16..20].copy_from_slice(&dst.octets());
+        payload[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        payload[22..24].copy_from_slice(&80u16.to_be_bytes());
+        payload[32] = 0x50;
+        payload
+    }
+
+    fn data_packet(src: Ipv4Addr, dst: Ipv4Addr, from_peer: crate::config::PeerId) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(&ipv4_tcp_payload(src, dst));
+        packet.fill_peer_manager_hdr(from_peer, 999, PacketType::Data as u8);
+        packet
+    }
+
+    fn allow_all_inbound_acl() -> Acl {
+        Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "allow_all_inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Allow as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }
+    }
+
+    const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 1);
+
+    async fn inbound_allowed(
+        filter: &AclFilter,
+        packet: &ZCPacket,
+        source_peer_id: Option<crate::config::PeerId>,
+        route: &OwnedIpRoute,
+    ) -> bool {
+        filter
+            .process_packet_with_acl(
+                packet,
+                true,
+                source_peer_id,
+                Some(LOCAL_IP),
+                |_| false,
+                route,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn credential_inbound_packet_with_owned_source_ip_is_allowed_without_acl_rules() {
+        let src_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let source_peer_id = 7;
+        let route = OwnedIpRoute::new(src_ip, source_peer_id);
+        let packet = data_packet(src_ip, LOCAL_IP, source_peer_id);
+        let filter = AclFilter::new();
+
+        assert!(
+            inbound_allowed(&filter, &packet, Some(source_peer_id), &route).await,
+            "credential packets with an owned source IP should pass the ownership gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_inbound_packet_with_forged_source_ip_is_denied_before_acl_rules() {
+        let src_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let route = OwnedIpRoute::new(src_ip, 7);
+        let packet = data_packet(src_ip, LOCAL_IP, 8);
+
+        // No ACL configured: upstream's "ACL disabled" fast path must not
+        // skip the ownership check (trap T-b).
+        let filter = AclFilter::new();
+        assert!(
+            !inbound_allowed(&filter, &packet, Some(8), &route).await,
+            "credential packets must not be allowed to claim another peer's source IP"
+        );
+
+        // An ACL that allows everything does not let the forged packet in.
+        filter.reload_rules(Some(&allow_all_inbound_acl()));
+        assert!(!inbound_allowed(&filter, &packet, Some(8), &route).await);
+    }
+
+    #[tokio::test]
+    async fn credential_inbound_packet_with_unowned_source_ip_is_denied_before_acl_rules() {
+        let src_ip = Ipv4Addr::new(10, 10, 0, 3);
+        let route = OwnedIpRoute::new(Ipv4Addr::new(10, 10, 0, 2), 7);
+        let packet = data_packet(src_ip, LOCAL_IP, 7);
+
+        let filter = AclFilter::new();
+        assert!(
+            !inbound_allowed(&filter, &packet, Some(7), &route).await,
+            "credential packets with an unowned source IP should be denied even when ACL is disabled"
+        );
+
+        filter.reload_rules(Some(&allow_all_inbound_acl()));
+        assert!(!inbound_allowed(&filter, &packet, Some(7), &route).await);
+    }
+
+    #[tokio::test]
+    async fn credential_inbound_packet_with_truncated_transport_is_still_checked() {
+        // A forged source with a TCP header cut short makes the full packet
+        // parse fail, which the ACL treats as "unknown, allow". The ownership
+        // check reads only the IP header, so the packet is still dropped.
+        let src_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let route = OwnedIpRoute::new(src_ip, 7);
+        let mut payload = ipv4_tcp_payload(src_ip, LOCAL_IP);
+        payload[2..4].copy_from_slice(&24u16.to_be_bytes());
+        let mut packet = ZCPacket::new_with_payload(&payload[..24]);
+        packet.fill_peer_manager_hdr(8, 999, PacketType::Data as u8);
+
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&allow_all_inbound_acl()));
+        assert!(!inbound_allowed(&filter, &packet, Some(8), &route).await);
+        // The same packet from its owner is left to the ACL as before.
+        assert!(inbound_allowed(&filter, &packet, Some(7), &route).await);
+
+        let mut not_ip = ZCPacket::new_with_payload(&[0u8; 24]);
+        not_ip.fill_peer_manager_hdr(7, 999, PacketType::Data as u8);
+        assert!(!inbound_allowed(&filter, &not_ip, Some(7), &route).await);
+    }
+
+    #[tokio::test]
+    async fn non_credential_and_outbound_packets_skip_the_ownership_check() {
+        let route = OwnedIpRoute::new(Ipv4Addr::new(10, 10, 0, 2), 7);
+        let foreign_src = data_packet(Ipv4Addr::new(10, 10, 0, 9), LOCAL_IP, 8);
+        let filter = AclFilter::new();
+
+        // Admin and shared-node peers keep upstream behaviour.
+        assert!(inbound_allowed(&filter, &foreign_src, None, &route).await);
+        // Outbound (NIC) packets are never checked for ownership.
+        assert!(
+            filter
+                .process_packet_with_acl(&foreign_src, false, Some(8), None, |_| false, &route)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_source_peer_id_uses_direct_identity_or_route_flag() {
+        use crate::proto::peer_rpc::PeerIdentityType;
+
+        let mut route = OwnedIpRoute::new(Ipv4Addr::new(10, 10, 0, 2), 7);
+        route.credential_peer_id = Some(9);
+
+        assert_eq!(
+            super::credential_source_peer_id(Some(PeerIdentityType::Credential), &route, 7).await,
+            Some(7)
+        );
+        assert_eq!(
+            super::credential_source_peer_id(None, &route, 9).await,
+            Some(9),
+            "a relayed credential peer is known from its route feature flag"
+        );
+        assert_eq!(
+            super::credential_source_peer_id(Some(PeerIdentityType::Admin), &route, 7).await,
+            None
+        );
+        assert_eq!(
+            super::credential_source_peer_id(None, &route, 7).await,
+            None
+        );
     }
 }

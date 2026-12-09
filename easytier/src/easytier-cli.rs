@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     future::Future,
+    io::Read,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     pin::Pin,
@@ -35,12 +36,12 @@ use tokio::time::timeout;
 use easytier::{
     common::{constants::EASYTIER_VERSION, stun::runtime_stun_info_collector},
     proto::{
-        acl::{Acl, AclStats},
+        acl::{Acl, AclStats, AclV1, Action, Chain, ChainType, Protocol, Rule},
         api::{
             config::{
                 AclPatch, ConfigPatchAction, ConfigRpc, ConfigRpcClientFactory, GetConfigRequest,
-                InstanceConfigPatch, PatchConfigRequest, PortForwardPatch, StringPatch, UrlPatch,
-                VpnPortalClientPatch,
+                InstanceConfigPatch, PatchConfigRequest, PatchConfigResponse, PortForwardPatch,
+                StringPatch, UrlPatch, VpnPortalClientPatch,
             },
             instance::{
                 AclManageRpc, AclManageRpcClientFactory, Connector, ConnectorManageRpc,
@@ -384,6 +385,345 @@ enum AclSubCommand {
     Stats,
     /// Replace the whole ACL at runtime without restarting easytier-core
     Set(AclSetArgs),
+    /// Apply one strict Giga Portal Canary TCP exposure ACL from stdin
+    ApplyCanary,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum CanaryAclArtifact {
+    V1(CanaryAclArtifactV1),
+    V2(CanaryAclArtifactV2),
+    V3(CanaryAclArtifactV3),
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryAclArtifactV1 {
+    schema_version: u16,
+    revision: u64,
+    network_id: uuid::Uuid,
+    gateway_node_id: uuid::Uuid,
+    source_device_id: uuid::Uuid,
+    source_group: String,
+    listener_ipv4: std::net::Ipv4Addr,
+    listener_port: u16,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryAclArtifactV2 {
+    schema_version: u16,
+    revision: u64,
+    network_id: uuid::Uuid,
+    gateway_node_id: uuid::Uuid,
+    source_device_id: uuid::Uuid,
+    source_group: String,
+    listener_ipv4: std::net::Ipv4Addr,
+    listener_port: u16,
+    stream_targets: Vec<CanaryStreamTarget>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryAclArtifactV3 {
+    schema_version: u16,
+    revision: u64,
+    network_id: uuid::Uuid,
+    gateway_node_id: uuid::Uuid,
+    source_device_id: uuid::Uuid,
+    source_group: String,
+    listener_ipv4: std::net::Ipv4Addr,
+    listener_port: u16,
+    stream_targets: Vec<CanaryStreamTarget>,
+    service_targets: Vec<CanaryServiceTarget>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryStreamTarget {
+    rum_node_id: uuid::Uuid,
+    overlay_ipv4: std::net::Ipv4Addr,
+    tcp_ports: Vec<u16>,
+    udp_ports: Vec<u16>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanaryServiceTarget {
+    service_id: uuid::Uuid,
+    listener_port: u16,
+}
+
+const CANARY_SERVICE_PORTS: std::ops::RangeInclusive<u16> = 20000..=20999;
+
+/// Receipt printed by `acl apply-canary`. The Giga Portal gateway runner
+/// parses exactly these five fields, with the revisions as JSON numbers.
+/// Giga 2.6.3 printed the serde form of `PatchConfigResponse`; 2.7 serializes
+/// proto types with pbjson (64-bit integers as strings, default values
+/// omitted), so the receipt keeps its own serde type.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct CanaryAclReceipt {
+    applied: bool,
+    acl_requested_revision: u64,
+    acl_applied_revision: u64,
+    acl_sha256: String,
+    acl_rolled_back: bool,
+}
+
+impl From<PatchConfigResponse> for CanaryAclReceipt {
+    fn from(response: PatchConfigResponse) -> Self {
+        Self {
+            applied: response.applied,
+            acl_requested_revision: response.acl_requested_revision,
+            acl_applied_revision: response.acl_applied_revision,
+            acl_sha256: response.acl_sha256,
+            acl_rolled_back: response.acl_rolled_back,
+        }
+    }
+}
+
+/// An ACL patch that the instance rejected reports a rollback receipt rather
+/// than an RPC error. Commands that print their own success message check it.
+fn ensure_acl_patch_not_rolled_back(response: &PatchConfigResponse) -> Result<(), Error> {
+    if response.acl_rolled_back {
+        anyhow::bail!(
+            "the instance rejected the ACL (revision {}); ACL revision {} stays in effect",
+            response.acl_requested_revision,
+            response.acl_applied_revision
+        );
+    }
+    Ok(())
+}
+
+struct CanaryAclParts<'a> {
+    schema_matches: bool,
+    revision: u64,
+    network_id: uuid::Uuid,
+    gateway_node_id: uuid::Uuid,
+    source_device_id: uuid::Uuid,
+    source_group: &'a str,
+    listener_ipv4: std::net::Ipv4Addr,
+    listener_port: u16,
+    stream_targets: &'a [CanaryStreamTarget],
+    service_targets: Option<&'a [CanaryServiceTarget]>,
+}
+
+impl CanaryAclArtifact {
+    fn parts(&self) -> CanaryAclParts<'_> {
+        match self {
+            Self::V1(artifact) => CanaryAclParts {
+                schema_matches: artifact.schema_version == 1,
+                revision: artifact.revision,
+                network_id: artifact.network_id,
+                gateway_node_id: artifact.gateway_node_id,
+                source_device_id: artifact.source_device_id,
+                source_group: &artifact.source_group,
+                listener_ipv4: artifact.listener_ipv4,
+                listener_port: artifact.listener_port,
+                stream_targets: &[],
+                service_targets: None,
+            },
+            Self::V2(artifact) => CanaryAclParts {
+                schema_matches: artifact.schema_version == 2,
+                revision: artifact.revision,
+                network_id: artifact.network_id,
+                gateway_node_id: artifact.gateway_node_id,
+                source_device_id: artifact.source_device_id,
+                source_group: &artifact.source_group,
+                listener_ipv4: artifact.listener_ipv4,
+                listener_port: artifact.listener_port,
+                stream_targets: &artifact.stream_targets,
+                service_targets: None,
+            },
+            Self::V3(artifact) => CanaryAclParts {
+                schema_matches: artifact.schema_version == 3,
+                revision: artifact.revision,
+                network_id: artifact.network_id,
+                gateway_node_id: artifact.gateway_node_id,
+                source_device_id: artifact.source_device_id,
+                source_group: &artifact.source_group,
+                listener_ipv4: artifact.listener_ipv4,
+                listener_port: artifact.listener_port,
+                stream_targets: &artifact.stream_targets,
+                service_targets: Some(&artifact.service_targets),
+            },
+        }
+    }
+}
+
+fn compile_canary_acl(artifact: &CanaryAclArtifact) -> Result<Acl, Error> {
+    let parts = artifact.parts();
+    if !parts.schema_matches
+        || parts.revision == 0
+        || parts.network_id.is_nil()
+        || parts.gateway_node_id.is_nil()
+        || parts.source_device_id.is_nil()
+        || parts.listener_port == 0
+        || !is_canary_overlay_unicast(parts.listener_ipv4)
+        || !parts.source_group.starts_with("giga:v2:")
+        || parts.source_group.len() > 200
+        || !parts.source_group.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b':' | b'-')
+        })
+        || !valid_canary_stream_targets(parts.stream_targets)
+        || !parts
+            .service_targets
+            .is_none_or(|targets| valid_canary_service_targets(targets, parts.listener_port))
+    {
+        anyhow::bail!("invalid Giga Portal Canary ACL artifact");
+    }
+
+    let mut rules = vec![Rule {
+        name: "giga_v2_canary_scoped_tcp".to_string(),
+        description: "Allow one scoped Device credential group".to_string(),
+        priority: u16::MAX.into(),
+        enabled: true,
+        protocol: Protocol::Tcp as i32,
+        ports: vec![parts.listener_port.to_string()],
+        destination_ips: vec![format!("{}/32", parts.listener_ipv4)],
+        action: Action::Allow as i32,
+        stateful: true,
+        source_groups: vec![parts.source_group.to_string()],
+        ..Default::default()
+    }];
+    for (target_index, target) in parts.stream_targets.iter().enumerate() {
+        if !target.tcp_ports.is_empty() {
+            rules.push(canary_stream_rule(
+                target_index,
+                Protocol::Tcp,
+                &target.tcp_ports,
+                target.overlay_ipv4,
+                parts.source_group,
+                rules.len(),
+            ));
+        }
+        if !target.udp_ports.is_empty() {
+            rules.push(canary_stream_rule(
+                target_index,
+                Protocol::Udp,
+                &target.udp_ports,
+                target.overlay_ipv4,
+                parts.source_group,
+                rules.len(),
+            ));
+        }
+    }
+    for (service_index, service) in parts.service_targets.unwrap_or_default().iter().enumerate() {
+        rules.push(canary_service_rule(
+            service_index,
+            service.listener_port,
+            parts.listener_ipv4,
+            parts.source_group,
+            rules.len(),
+        ));
+    }
+
+    Ok(Acl {
+        acl_v1: Some(AclV1 {
+            chains: vec![Chain {
+                name: "giga_v2_canary_inbound".to_string(),
+                chain_type: ChainType::Inbound as i32,
+                description: "Giga Portal Canary scoped inbound exposure".to_string(),
+                enabled: true,
+                rules,
+                default_action: Action::Drop as i32,
+            }],
+            group: None,
+        }),
+    })
+}
+
+fn valid_canary_stream_targets(targets: &[CanaryStreamTarget]) -> bool {
+    let mut previous_node_id = None;
+    targets.iter().all(|target| {
+        let ordered = previous_node_id.is_none_or(|previous| previous < target.rum_node_id);
+        previous_node_id = Some(target.rum_node_id);
+        ordered
+            && !target.rum_node_id.is_nil()
+            && is_canary_overlay_unicast(target.overlay_ipv4)
+            && target.tcp_ports.len() + target.udp_ports.len() <= 512
+            && (!target.tcp_ports.is_empty() || !target.udp_ports.is_empty())
+            && valid_canary_ports(&target.tcp_ports)
+            && valid_canary_ports(&target.udp_ports)
+    })
+}
+
+fn valid_canary_service_targets(targets: &[CanaryServiceTarget], listener_port: u16) -> bool {
+    let mut previous_service_id = None;
+    let mut ports = std::collections::BTreeSet::new();
+    !targets.is_empty()
+        && targets.iter().all(|target| {
+            let ordered = previous_service_id.is_none_or(|previous| previous < target.service_id);
+            previous_service_id = Some(target.service_id);
+            ordered
+                && !target.service_id.is_nil()
+                && CANARY_SERVICE_PORTS.contains(&target.listener_port)
+                && target.listener_port != listener_port
+                && ports.insert(target.listener_port)
+        })
+}
+
+fn valid_canary_ports(ports: &[u16]) -> bool {
+    ports.iter().all(|port| *port != 0) && ports.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn is_canary_overlay_unicast(address: std::net::Ipv4Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_multicast()
+        && !address.is_broadcast()
+        && !address.is_link_local()
+}
+
+fn canary_stream_rule(
+    target_index: usize,
+    protocol: Protocol,
+    ports: &[u16],
+    overlay_ipv4: std::net::Ipv4Addr,
+    source_group: &str,
+    rule_index: usize,
+) -> Rule {
+    let protocol_name = match protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+        _ => unreachable!("stream rules are only compiled for TCP and UDP"),
+    };
+    Rule {
+        name: format!("giga_v2_rum_stream_{target_index:04}_{protocol_name}"),
+        description: format!("Allow scoped RUM stream {protocol_name} traffic"),
+        priority: u32::from(u16::MAX).saturating_sub(rule_index as u32),
+        enabled: true,
+        protocol: protocol as i32,
+        ports: ports.iter().map(u16::to_string).collect(),
+        destination_ips: vec![format!("{overlay_ipv4}/32")],
+        action: Action::Allow as i32,
+        stateful: true,
+        source_groups: vec![source_group.to_string()],
+        ..Default::default()
+    }
+}
+
+fn canary_service_rule(
+    service_index: usize,
+    port: u16,
+    listener_ipv4: std::net::Ipv4Addr,
+    source_group: &str,
+    rule_index: usize,
+) -> Rule {
+    Rule {
+        name: format!("giga_v2_canary_service_{service_index:04}"),
+        description: "Allow one scoped Gateway service listener".to_string(),
+        priority: u32::from(u16::MAX).saturating_sub(rule_index as u32),
+        enabled: true,
+        protocol: Protocol::Tcp as i32,
+        ports: vec![port.to_string()],
+        destination_ips: vec![format!("{listener_ipv4}/32")],
+        action: Action::Allow as i32,
+        stateful: true,
+        source_groups: vec![source_group.to_string()],
+        ..Default::default()
+    }
 }
 
 #[derive(Args, Debug)]
@@ -777,6 +1117,396 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
 mod tests {
     use super::*;
     use easytier::proto::api::instance::PeerConnInfo;
+
+    fn canary_acl_artifact() -> CanaryAclArtifact {
+        CanaryAclArtifact::V1(CanaryAclArtifactV1 {
+            schema_version: 1,
+            revision: 7,
+            network_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            gateway_node_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            source_device_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            source_group: "giga:v2:network:device:credential".to_string(),
+            listener_ipv4: "10.93.0.3".parse().unwrap(),
+            listener_port: 17890,
+        })
+    }
+
+    fn canary_acl_artifact_v2() -> CanaryAclArtifact {
+        CanaryAclArtifact::V2(CanaryAclArtifactV2 {
+            schema_version: 2,
+            revision: 8,
+            network_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            gateway_node_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            source_device_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            source_group: "giga:v2:network:device:credential".to_string(),
+            listener_ipv4: "10.93.0.3".parse().unwrap(),
+            listener_port: 17890,
+            stream_targets: vec![
+                CanaryStreamTarget {
+                    rum_node_id: "00000000-0000-4000-8000-000000000010".parse().unwrap(),
+                    overlay_ipv4: "10.93.0.20".parse().unwrap(),
+                    tcp_ports: vec![47984, 47989],
+                    udp_ports: vec![47998, 47999, 48000],
+                },
+                CanaryStreamTarget {
+                    rum_node_id: "00000000-0000-4000-8000-000000000020".parse().unwrap(),
+                    overlay_ipv4: "10.93.0.21".parse().unwrap(),
+                    tcp_ports: vec![48010],
+                    udp_ports: vec![],
+                },
+            ],
+        })
+    }
+
+    fn canary_acl_artifact_v3() -> CanaryAclArtifact {
+        let CanaryAclArtifact::V2(v2) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        CanaryAclArtifact::V3(CanaryAclArtifactV3 {
+            schema_version: 3,
+            revision: 9,
+            network_id: v2.network_id,
+            gateway_node_id: v2.gateway_node_id,
+            source_device_id: v2.source_device_id,
+            source_group: v2.source_group,
+            listener_ipv4: v2.listener_ipv4,
+            listener_port: v2.listener_port,
+            stream_targets: v2.stream_targets,
+            service_targets: vec![
+                CanaryServiceTarget {
+                    service_id: "00000000-0000-4000-8000-000000000100".parse().unwrap(),
+                    listener_port: 20001,
+                },
+                CanaryServiceTarget {
+                    service_id: "00000000-0000-4000-8000-000000000200".parse().unwrap(),
+                    listener_port: 20000,
+                },
+            ],
+        })
+    }
+
+    fn canary_acl_v3_json() -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 3,
+            "revision": 9,
+            "networkId": "00000000-0000-4000-8000-000000000001",
+            "gatewayNodeId": "00000000-0000-4000-8000-000000000002",
+            "sourceDeviceId": "00000000-0000-4000-8000-000000000003",
+            "sourceGroup": "giga:v2:stream-client",
+            "listenerIpv4": "10.93.0.3",
+            "listenerPort": 17891,
+            "streamTargets": [],
+            "serviceTargets": [
+                {"serviceId": "00000000-0000-4000-8000-000000000100", "listenerPort": 20001}
+            ]
+        })
+    }
+
+    #[test]
+    fn canary_acl_compiles_one_scoped_tcp_rule_with_default_drop() {
+        let artifact = canary_acl_artifact();
+        let listener_port = artifact.parts().listener_port;
+        let listener_ipv4 = artifact.parts().listener_ipv4;
+        let source_group = artifact.parts().source_group.to_string();
+        let acl = compile_canary_acl(&artifact).expect("strict artifact");
+        let acl_v1 = acl.acl_v1.expect("v1");
+        assert_eq!(acl_v1.chains.len(), 1);
+        let chain = &acl_v1.chains[0];
+        assert_eq!(chain.chain_type, ChainType::Inbound as i32);
+        assert_eq!(chain.default_action, Action::Drop as i32);
+        assert_eq!(chain.rules.len(), 1);
+        let rule = &chain.rules[0];
+        assert_eq!(rule.protocol, Protocol::Tcp as i32);
+        assert_eq!(rule.ports, [listener_port.to_string()]);
+        assert_eq!(rule.destination_ips, [format!("{listener_ipv4}/32")]);
+        assert_eq!(rule.source_groups, [source_group]);
+        assert_eq!(rule.action, Action::Allow as i32);
+        assert!(rule.stateful);
+    }
+
+    #[test]
+    fn canary_acl_rejects_unscoped_group_loopback_and_zero_revision() {
+        let CanaryAclArtifact::V1(mut artifact) = canary_acl_artifact() else {
+            unreachable!()
+        };
+        artifact.source_group = "easytier:direct-tcp".to_string();
+        assert!(compile_canary_acl(&CanaryAclArtifact::V1(artifact)).is_err());
+
+        let CanaryAclArtifact::V1(mut artifact) = canary_acl_artifact() else {
+            unreachable!()
+        };
+        artifact.listener_ipv4 = std::net::Ipv4Addr::LOCALHOST;
+        assert!(compile_canary_acl(&CanaryAclArtifact::V1(artifact)).is_err());
+
+        let CanaryAclArtifact::V1(mut artifact) = canary_acl_artifact() else {
+            unreachable!()
+        };
+        artifact.revision = 0;
+        assert!(compile_canary_acl(&CanaryAclArtifact::V1(artifact)).is_err());
+    }
+
+    #[test]
+    fn canary_acl_v2_compiles_canonical_rum_tcp_and_udp_rules() {
+        let artifact = canary_acl_artifact_v2();
+        let acl = compile_canary_acl(&artifact).expect("strict v2 artifact");
+        let rules = &acl.acl_v1.expect("v1 wire ACL").chains[0].rules;
+
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].name, "giga_v2_canary_scoped_tcp");
+        assert_eq!(rules[1].name, "giga_v2_rum_stream_0000_tcp");
+        assert_eq!(rules[1].protocol, Protocol::Tcp as i32);
+        assert_eq!(rules[1].ports, ["47984", "47989"]);
+        assert_eq!(rules[1].destination_ips, ["10.93.0.20/32"]);
+        assert_eq!(rules[2].name, "giga_v2_rum_stream_0000_udp");
+        assert_eq!(rules[2].protocol, Protocol::Udp as i32);
+        assert_eq!(rules[2].ports, ["47998", "47999", "48000"]);
+        assert_eq!(rules[3].name, "giga_v2_rum_stream_0001_tcp");
+        assert_eq!(rules[3].ports, ["48010"]);
+        assert!(
+            rules
+                .windows(2)
+                .all(|pair| pair[0].priority > pair[1].priority)
+        );
+        assert!(rules.iter().all(|rule| {
+            rule.source_groups == ["giga:v2:network:device:credential"]
+                && rule.action == Action::Allow as i32
+                && rule.stateful
+        }));
+    }
+
+    #[test]
+    fn canary_acl_v2_rejects_noncanonical_targets_and_ports() {
+        let CanaryAclArtifact::V2(mut artifact) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        artifact.stream_targets.swap(0, 1);
+        assert!(compile_canary_acl(&CanaryAclArtifact::V2(artifact)).is_err());
+
+        let CanaryAclArtifact::V2(mut artifact) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        artifact.stream_targets[0].tcp_ports = vec![47989, 47984];
+        assert!(compile_canary_acl(&CanaryAclArtifact::V2(artifact)).is_err());
+
+        let CanaryAclArtifact::V2(mut artifact) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        artifact.stream_targets[0].tcp_ports.clear();
+        artifact.stream_targets[0].udp_ports.clear();
+        assert!(compile_canary_acl(&CanaryAclArtifact::V2(artifact)).is_err());
+
+        let CanaryAclArtifact::V2(mut artifact) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        artifact.stream_targets[0].overlay_ipv4 = std::net::Ipv4Addr::LOCALHOST;
+        assert!(compile_canary_acl(&CanaryAclArtifact::V2(artifact)).is_err());
+    }
+
+    #[test]
+    fn canary_acl_v2_rejects_more_than_512_ports_per_target() {
+        let CanaryAclArtifact::V2(mut artifact) = canary_acl_artifact_v2() else {
+            unreachable!()
+        };
+        artifact.stream_targets[0].tcp_ports = (1..=512).collect();
+        artifact.stream_targets[0].udp_ports = vec![513];
+        assert!(compile_canary_acl(&CanaryAclArtifact::V2(artifact)).is_err());
+    }
+
+    #[test]
+    fn canary_acl_json_rejects_unknown_fields() {
+        let input = serde_json::json!({
+            "schemaVersion": 1,
+            "revision": 1,
+            "networkId": "00000000-0000-4000-8000-000000000001",
+            "gatewayNodeId": "00000000-0000-4000-8000-000000000002",
+            "sourceDeviceId": "00000000-0000-4000-8000-000000000003",
+            "sourceGroup": "giga:v2:network:device:credential",
+            "listenerIpv4": "10.93.0.3",
+            "listenerPort": 17890,
+            "networkSecret": "forbidden"
+        });
+        assert!(serde_json::from_value::<CanaryAclArtifact>(input).is_err());
+    }
+
+    #[test]
+    fn canary_acl_v3_appends_one_scoped_tcp_rule_per_service() {
+        let v2_rules = compile_canary_acl(&canary_acl_artifact_v2())
+            .expect("strict v2 artifact")
+            .acl_v1
+            .expect("v1 wire ACL")
+            .chains
+            .remove(0)
+            .rules;
+        let acl = compile_canary_acl(&canary_acl_artifact_v3()).expect("strict v3 artifact");
+        let acl_v1 = acl.acl_v1.expect("v1 wire ACL");
+        assert_eq!(acl_v1.chains.len(), 1);
+        let chain = &acl_v1.chains[0];
+        assert_eq!(chain.chain_type, ChainType::Inbound as i32);
+        assert_eq!(chain.default_action, Action::Drop as i32);
+
+        let rules = &chain.rules;
+        assert_eq!(rules.len(), v2_rules.len() + 2);
+        assert_eq!(rules[..v2_rules.len()], v2_rules[..]);
+        let services = &rules[v2_rules.len()..];
+        assert_eq!(services[0].name, "giga_v2_canary_service_0000");
+        assert_eq!(services[0].ports, ["20001"]);
+        assert_eq!(services[1].name, "giga_v2_canary_service_0001");
+        assert_eq!(services[1].ports, ["20000"]);
+        assert!(services.iter().all(|rule| {
+            rule.protocol == Protocol::Tcp as i32
+                && rule.destination_ips == ["10.93.0.3/32"]
+                && rule.source_groups == ["giga:v2:network:device:credential"]
+                && rule.action == Action::Allow as i32
+                && rule.stateful
+                && rule.enabled
+        }));
+        assert!(
+            rules
+                .windows(2)
+                .all(|pair| pair[0].priority > pair[1].priority)
+        );
+    }
+
+    #[test]
+    fn canary_acl_v3_rejects_noncanonical_service_targets() {
+        let invalid: [fn(&mut CanaryAclArtifactV3); 8] = [
+            |artifact| artifact.service_targets.clear(),
+            |artifact| artifact.service_targets.swap(0, 1),
+            |artifact| {
+                artifact.service_targets[1].service_id = artifact.service_targets[0].service_id
+            },
+            |artifact| artifact.service_targets[0].service_id = uuid::Uuid::nil(),
+            |artifact| artifact.service_targets[1].listener_port = 20001,
+            |artifact| artifact.service_targets[0].listener_port = 19999,
+            |artifact| artifact.service_targets[0].listener_port = 21000,
+            |artifact| {
+                artifact.listener_port = 20001;
+            },
+        ];
+        for (case, mutate) in invalid.into_iter().enumerate() {
+            let CanaryAclArtifact::V3(mut artifact) = canary_acl_artifact_v3() else {
+                unreachable!()
+            };
+            mutate(&mut artifact);
+            assert!(
+                compile_canary_acl(&CanaryAclArtifact::V3(artifact)).is_err(),
+                "case {case}"
+            );
+        }
+
+        let CanaryAclArtifact::V3(mut artifact) = canary_acl_artifact_v3() else {
+            unreachable!()
+        };
+        artifact.stream_targets.swap(0, 1);
+        assert!(compile_canary_acl(&CanaryAclArtifact::V3(artifact)).is_err());
+    }
+
+    #[test]
+    fn canary_acl_v3_json_keeps_exact_schema_fields() {
+        let artifact: CanaryAclArtifact =
+            serde_json::from_value(canary_acl_v3_json()).expect("v3 artifact");
+        assert!(matches!(artifact, CanaryAclArtifact::V3(_)));
+        let rules = &compile_canary_acl(&artifact)
+            .expect("strict v3 artifact")
+            .acl_v1
+            .expect("v1 wire ACL")
+            .chains[0]
+            .rules;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1].name, "giga_v2_canary_service_0000");
+        assert_eq!(rules[1].source_groups, ["giga:v2:stream-client"]);
+
+        let mut v2_with_services = canary_acl_v3_json();
+        v2_with_services["schemaVersion"] = serde_json::json!(2);
+        let artifact: CanaryAclArtifact =
+            serde_json::from_value(v2_with_services).expect("v3 field shape");
+        assert!(compile_canary_acl(&artifact).is_err());
+
+        let mut v3_without_services = canary_acl_v3_json();
+        v3_without_services
+            .as_object_mut()
+            .expect("artifact")
+            .remove("serviceTargets");
+        let artifact: CanaryAclArtifact =
+            serde_json::from_value(v3_without_services).expect("v2 field shape");
+        assert!(compile_canary_acl(&artifact).is_err());
+
+        let mut v3_without_streams = canary_acl_v3_json();
+        v3_without_streams
+            .as_object_mut()
+            .expect("artifact")
+            .remove("streamTargets");
+        assert!(serde_json::from_value::<CanaryAclArtifact>(v3_without_streams).is_err());
+
+        let mut unknown_service_field = canary_acl_v3_json();
+        unknown_service_field["serviceTargets"][0]["upstreamPort"] = serde_json::json!(8080);
+        assert!(serde_json::from_value::<CanaryAclArtifact>(unknown_service_field).is_err());
+    }
+
+    #[test]
+    fn canary_acl_receipt_json_matches_the_gateway_runner_contract() {
+        let response = PatchConfigResponse {
+            applied: false,
+            acl_requested_revision: 9,
+            acl_applied_revision: 12,
+            acl_sha256: "ab".repeat(32),
+            acl_rolled_back: false,
+        };
+        let expected = format!(
+            r#"{{"applied":false,"acl_requested_revision":9,"acl_applied_revision":12,"acl_sha256":"{}","acl_rolled_back":false}}"#,
+            "ab".repeat(32)
+        );
+
+        let printed = serde_json::to_string(&CanaryAclReceipt::from(response.clone())).unwrap();
+
+        assert_eq!(printed, expected);
+        // The proto's own JSON form (pbjson) is not the runner contract.
+        assert_ne!(serde_json::to_string(&response).unwrap(), expected);
+    }
+
+    #[test]
+    fn canary_acl_apply_command_parses_with_the_runner_arguments() {
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "--rpc-portal",
+            "127.0.0.1:15888",
+            "--output",
+            "json",
+            "--instance-name",
+            "giga-canary",
+            "acl",
+            "apply-canary",
+        ])
+        .unwrap();
+        assert_eq!(cli.output_format, OutputFormat::Json);
+        assert_eq!(cli.instance_select.name.as_deref(), Some("giga-canary"));
+        assert!(matches!(
+            cli.sub_command,
+            SubCommand::Acl(AclArgs {
+                sub_command: Some(AclSubCommand::ApplyCanary)
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["easytier-cli", "acl", "apply-canary", "--revision", "1"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rolled_back_acl_patch_is_reported_as_a_failure() {
+        let mut response = PatchConfigResponse {
+            applied: true,
+            acl_requested_revision: 3,
+            acl_applied_revision: 3,
+            ..Default::default()
+        };
+        assert!(ensure_acl_patch_not_rolled_back(&response).is_ok());
+        response.applied = false;
+        response.acl_applied_revision = 2;
+        response.acl_rolled_back = true;
+        let error = ensure_acl_patch_not_rolled_back(&response).unwrap_err();
+        assert!(error.to_string().contains("rejected the ACL"));
+    }
 
     #[test]
     fn dns_commands_parse_and_files_preserve_clear_semantics() {
@@ -2521,10 +3251,10 @@ impl<'a> CommandHandler<'a> {
                 ..Default::default()
             }),
         };
-        let _response = client
+        let response = client
             .patch_config(BaseController::default(), request)
             .await?;
-        Ok(())
+        ensure_acl_patch_not_rolled_back(&response)
     }
 
     async fn handle_acl_set(&self, raw: &str) -> Result<(), Error> {
@@ -2671,6 +3401,48 @@ impl<'a> CommandHandler<'a> {
                     .join(", ")
             ));
         }
+        Ok(())
+    }
+
+    async fn handle_acl_apply_canary(&self) -> Result<(), Error> {
+        if !self.has_explicit_instance_selector() {
+            anyhow::bail!("Giga Portal Canary ACL apply requires one explicit instance selector");
+        }
+        if *self.output_format != OutputFormat::Json {
+            anyhow::bail!("Giga Portal Canary ACL apply requires --output json");
+        }
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut input)?;
+        if input.is_empty() || input.len() > 64 * 1024 {
+            anyhow::bail!("Giga Portal Canary ACL artifact exceeds the input limit");
+        }
+        let artifact: CanaryAclArtifact = serde_json::from_slice(&input)
+            .context("invalid Giga Portal Canary ACL artifact JSON")?;
+        let acl = compile_canary_acl(&artifact)?;
+        let response = self
+            .get_config_client()
+            .await?
+            .patch_config(
+                BaseController::default(),
+                PatchConfigRequest {
+                    instance: Some(self.instance_selector.clone()),
+                    patch: Some(InstanceConfigPatch {
+                        acl: Some(AclPatch {
+                            acl: Some(acl),
+                            revision: Some(artifact.parts().revision),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await?;
+        println!(
+            "{}",
+            serde_json::to_string(&CanaryAclReceipt::from(response))?
+        );
         Ok(())
     }
 
@@ -2872,10 +3644,10 @@ impl<'a> CommandHandler<'a> {
             }),
         };
 
-        client
+        let response = client
             .patch_config(BaseController::default(), request)
             .await?;
-        Ok(())
+        ensure_acl_patch_not_rolled_back(&response)
     }
 
     async fn handle_whitelist_set_tcp(&self, ports: &str) -> Result<(), Error> {
@@ -2929,10 +3701,10 @@ impl<'a> CommandHandler<'a> {
             }),
         };
 
-        client
+        let response = client
             .patch_config(BaseController::default(), request)
             .await?;
-        Ok(())
+        ensure_acl_patch_not_rolled_back(&response)
     }
 
     async fn handle_whitelist_clear_tcp(&self) -> Result<(), Error> {
@@ -4156,6 +4928,9 @@ async fn main() -> Result<(), Error> {
             }
             Some(AclSubCommand::Set(args)) => {
                 handler.handle_acl_set(&args.acl).await?;
+            }
+            Some(AclSubCommand::ApplyCanary) => {
+                handler.handle_acl_apply_canary().await?;
             }
         },
         SubCommand::PortForward(port_forward_args) => match &port_forward_args.sub_command {

@@ -130,6 +130,11 @@ pub trait ConfigLoader: Send + Sync {
     fn get_acl(&self) -> Option<Acl>;
     fn set_acl(&self, acl: Option<Acl>);
 
+    /// Revision of the last ACL applied through a config patch. It is stored
+    /// next to the ACL so a restart cannot accept an older ACL patch.
+    fn get_acl_revision(&self) -> Option<u64>;
+    fn set_acl_revision(&self, revision: Option<u64>);
+
     fn get_tcp_whitelist(&self) -> Vec<String>;
     fn set_tcp_whitelist(&self, whitelist: Vec<String>);
 
@@ -447,6 +452,7 @@ struct Config {
     flags: FlagsPatch,
 
     acl: Option<Acl>,
+    acl_revision: Option<u64>,
 
     tcp_whitelist: Option<Vec<String>>,
     udp_whitelist: Option<Vec<String>>,
@@ -986,6 +992,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_acl(&self, acl: Option<Acl>) {
         self.config.lock().unwrap().acl = acl;
+    }
+
+    fn get_acl_revision(&self) -> Option<u64> {
+        self.config.lock().unwrap().acl_revision
+    }
+
+    fn set_acl_revision(&self, revision: Option<u64>) {
+        self.config.lock().unwrap().acl_revision = revision;
     }
 
     fn get_tcp_whitelist(&self) -> Vec<String> {
