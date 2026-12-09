@@ -15,6 +15,14 @@ use windivert::{WinDivert, layer};
 
 use crate::socket::fake_tcp::stack;
 
+/// Flags every handle here opens with. WINDIVERT_FLAG_NO_INSTALLS: the Giga
+/// client and gateway install and start the driver service themselves, so a
+/// missing driver fails the open instead of installing a driver from beside
+/// the executable.
+fn open_flags() -> WinDivertFlags {
+    WinDivertFlags::default().set_no_installs()
+}
+
 struct WinDivertReader {
     inner: UnsafeCell<WinDivert<layer::NetworkLayer>>,
 }
@@ -99,7 +107,7 @@ impl WinDivertTun {
         // Sniff mode: 1 (WINDIVERT_FLAG_SNIFF)
         // Layer: Network (0)
         // Priority: 0
-        let flags = WinDivertFlags::default().set_sniff();
+        let flags = open_flags().set_sniff();
         let reader = WinDivert::network(&filter, 0, flags).map_err(io::Error::other)?;
         let reader = Arc::new(WinDivertReader::new(reader));
         let reader_clone = reader.clone();
@@ -146,8 +154,7 @@ impl WinDivertTun {
         // Injection handle: filter "false" captures nothing. WinDivertSend blocks
         // until the stack accepts the packet, so it runs on its own thread and
         // never on the node's single runtime thread.
-        let mut sender =
-            WinDivert::network("false", 0, WinDivertFlags::default()).map_err(io::Error::other)?;
+        let mut sender = WinDivert::network("false", 0, open_flags()).map_err(io::Error::other)?;
         let (send_queue, send_rx) = sync_channel::<Vec<u8>>(SEND_QUEUE_LEN);
         std::thread::Builder::new()
             .name("windivert-send".into())
@@ -189,8 +196,8 @@ pub(crate) struct KernelInboundDrop {
 impl KernelInboundDrop {
     pub(crate) fn new(local: SocketAddr, remote: SocketAddr) -> io::Result<Self> {
         let filter = build_kernel_inbound_filter(local, remote)?;
-        let handle = WinDivert::network(&filter, -1, WinDivertFlags::default().set_drop())
-            .map_err(io::Error::other)?;
+        let handle =
+            WinDivert::network(&filter, -1, open_flags().set_drop()).map_err(io::Error::other)?;
         tracing::info!(%filter, "FakeTCP kernel inbound drop installed");
         Ok(Self {
             handle: std::sync::Mutex::new(handle),
@@ -319,5 +326,27 @@ impl stack::Tun for WinDivertTun {
 
     fn driver_type(&self) -> &'static str {
         "windivert"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_INSTALLS: u64 = 0x0010;
+
+    #[test]
+    fn every_handle_opens_without_installing_the_driver() {
+        for flags in [
+            open_flags(),
+            open_flags().set_sniff(),
+            open_flags().set_drop(),
+        ] {
+            assert_eq!(u64::from(flags) & NO_INSTALLS, NO_INSTALLS);
+        }
+        // No handle builds its flags any other way: open_flags() is the only
+        // place that names a WinDivertFlags constructor.
+        let source = include_str!("windivert.rs");
+        assert_eq!(source.matches(concat!("WinDivertFlags", "::")).count(), 1);
     }
 }
