@@ -1198,6 +1198,9 @@ where
 enum RoundOutcome {
     /// This node's NAT rules out initiating.
     Skipped,
+    /// Giga: the peer lacks the direct-TCP entitlement, so the round was not
+    /// coordinated. Not a punch failure: the peer's backoff is left alone.
+    NotEntitled,
     Connected,
     /// The peer's next round waits at least `floor`.
     Failed {
@@ -1214,6 +1217,8 @@ where
     async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
         crate::foundation::time::sleep(Duration::from_secs(1)).await;
         loop {
+            // Giga (S2): stop before waiting out a backoff or taking an
+            // extra-punch request for a peer that is not entitled.
             if !self.peer_source.direct_tcp_entitled(dst_peer_id).await {
                 tracing::info!(
                     dst_peer_id,
@@ -1253,12 +1258,11 @@ where
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
-        // Giga: first, before choosing a port or holding a STUN mapping.
-        if !self.peer_source.direct_tcp_entitled(dst_peer_id).await {
-            anyhow::bail!("peer {dst_peer_id} is not entitled for direct TCP");
-        }
         match self.initiator_round(dst_peer_id).await {
             RoundOutcome::Skipped => Ok(()),
+            RoundOutcome::NotEntitled => {
+                anyhow::bail!("peer {dst_peer_id} is not entitled for direct TCP")
+            }
             RoundOutcome::Connected => {
                 self.backoff.reset(dst_peer_id);
                 Ok(())
@@ -1335,6 +1339,18 @@ where
 
     /// One initiator round, not yet counted toward the peer's backoff.
     async fn initiator_round(&self, dst_peer_id: PeerId) -> RoundOutcome {
+        // Giga (S2): every round checks the destination first, before this
+        // node chooses a port, holds a STUN mapping, sprays, or sends the
+        // coordination RPC. Ordinary and extra rounds (`punch_extra_rounds`)
+        // all come through here, and the check runs again per round, so a
+        // credential revoked between rounds stops the next one.
+        if !self.peer_source.direct_tcp_entitled(dst_peer_id).await {
+            tracing::info!(
+                dst_peer_id,
+                "tcp hole punch round skipped (no direct TCP entitlement)"
+            );
+            return RoundOutcome::NotEntitled;
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
@@ -1609,8 +1625,6 @@ where
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
-            // TODO(WP3b): initiator side of the direct-entitlement gates S1-S4:
-            // skip a candidate this node is not entitled to reach directly.
             let static_allowed = should_background_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
                 false,
@@ -1656,6 +1670,8 @@ where
                 );
                 continue;
             }
+            // Giga (S2/S3): the peer adapter's candidates already leave
+            // unentitled peers out; checked again for any other peer source.
             if !self.peer_source.direct_tcp_entitled(peer_id).await {
                 tracing::debug!(
                     peer_id,
@@ -3138,6 +3154,8 @@ mod tests {
         entitled: Vec<PeerId>,
         candidates: Vec<TcpPunchCandidate>,
         rpc_stubs: AtomicUsize,
+        faketcp: bool,
+        punch: FakeTcpPunchOptions,
     }
 
     #[async_trait]
@@ -3152,6 +3170,14 @@ mod tests {
 
         fn tcp_hole_punching_disabled(&self) -> bool {
             false
+        }
+
+        fn faketcp_hole_punching_enabled(&self) -> bool {
+            self.faketcp
+        }
+
+        fn faketcp_punch_options(&self) -> FakeTcpPunchOptions {
+            self.punch
         }
 
         fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
@@ -3336,6 +3362,245 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(fixture.initiator().collect_peers_need_task().await, vec![7]);
+    }
+
+    /// FakeTCP port: WP3a's test peers with a direct-TCP entitlement that
+    /// can be revoked while the punch task runs.
+    struct RevocablePeers {
+        inner: TestPeers,
+        entitled: AtomicBool,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchPeerSource for RevocablePeers {
+        fn local_peer_id(&self) -> PeerId {
+            self.inner.local_peer_id()
+        }
+        fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+            self.inner.p2p_policy_flags()
+        }
+        fn tcp_hole_punching_disabled(&self) -> bool {
+            self.inner.tcp_hole_punching_disabled()
+        }
+        fn faketcp_hole_punching_enabled(&self) -> bool {
+            self.inner.faketcp_hole_punching_enabled()
+        }
+        fn faketcp_punch_options(&self) -> FakeTcpPunchOptions {
+            self.inner.faketcp_punch_options()
+        }
+        fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+            self.inner.p2p_demand_notify()
+        }
+        async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+            self.inner.candidates().await
+        }
+        async fn direct_tcp_entitled(&self, _: PeerId) -> bool {
+            self.entitled.load(Ordering::Relaxed)
+        }
+        fn rpc_stub(
+            &self,
+            dst_peer_id: PeerId,
+        ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync> {
+            self.inner.rpc_stub(dst_peer_id)
+        }
+    }
+
+    /// An initiator on WP3a's recording test host with the given peer source.
+    fn initiator_with<P: TcpHolePunchPeerSource>(
+        host: TestHost,
+        peer_source: Arc<P>,
+    ) -> TcpHolePunchConnectorData<TestHost, P> {
+        let events = host.events.clone();
+        TcpHolePunchConnectorData {
+            host: Arc::new(host),
+            stun: Arc::new(TestStun(events.clone())),
+            socket_context: SocketContext::default(),
+            peer_source,
+            transport_sink: Arc::new(TestTransportSink {
+                events,
+                fail_fake_upgrade: false,
+            }),
+            blacklist: TcpHolePunchBlacklist::new(),
+            last_stun_redetect: Default::default(),
+            backoff: Arc::default(),
+        }
+    }
+
+    fn recorded(events: &Events) -> Vec<Event> {
+        events.lock().unwrap().clone()
+    }
+
+    /// FakeTCP port, S1: a caller without the direct-TCP entitlement (or
+    /// without a caller id) that asks for a FakeTCP round, a sweep, or a
+    /// re-coordination gets an RPC error before the responder binds a port,
+    /// takes a STUN mapping, opens a FakeTCP socket (the WinDivert handle) or
+    /// dials. The test host records every bind, mapping, spray and dial.
+    #[tokio::test]
+    async fn faketcp_round_from_unentitled_caller_is_refused_before_any_socket() {
+        let events = Events::default();
+        let peer_source = Arc::new(EntitlementPeerSource {
+            entitled: vec![7],
+            ..Default::default()
+        });
+        let entitlement: Weak<EntitlementPeerSource> = Arc::downgrade(&peer_source);
+        let server = TcpHolePunchServer::new(
+            Arc::new(TestHost::new(true, events.clone())),
+            Arc::new(TestStun(events.clone())),
+            SocketContext::default(),
+            Arc::new(TestTransportSink {
+                events: events.clone(),
+                fail_fake_upgrade: false,
+            }),
+            true,
+            entitlement,
+        );
+        server.set_faketcp_sweep(true);
+        server.stopping.store(false, Ordering::Release);
+
+        let requests = [
+            faketcp_request(),
+            TcpHolePunchRequest {
+                sweep: Some(true),
+                ..faketcp_request()
+            },
+            TcpHolePunchRequest {
+                faketcp_version: Some(0),
+                previous_round_token: Some(vec![0x42; 16]),
+                ..faketcp_request()
+            },
+        ];
+        for request in requests {
+            for controller in [from_peer(8), BaseController::default()] {
+                let error = server
+                    .exchange_mapped_addr(controller, request.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains(DIRECT_TCP_ENTITLEMENT_DENIED),
+                    "{error}"
+                );
+            }
+        }
+        let seen = recorded(&events);
+        assert!(seen.is_empty(), "{seen:?}");
+        assert!(server.active_rounds.is_empty());
+        assert!(server.tasks.lock().unwrap().is_empty());
+        assert_eq!(server.backoff.remaining(8, Duration::ZERO), Duration::ZERO);
+
+        // The same server runs an entitled caller's FakeTCP round, so the
+        // recording above would have shown the work.
+        let response = server
+            .exchange_mapped_addr(from_peer(7), faketcp_request())
+            .await
+            .unwrap();
+        assert_eq!(response.faketcp_version, Some(1));
+        drain_rounds(&server).await;
+        let seen = recorded(&events);
+        assert!(
+            seen.iter().any(|event| matches!(event, Event::Mapping(_))),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, Event::Connect(options)
+                if options.purpose == TcpSocketPurpose::FakeTcpHolePunch)),
+            "{seen:?}"
+        );
+    }
+
+    /// FakeTCP port, S2: with FakeTCP, spray and sweep on and the peer behind
+    /// a symmetric NAT (the round that sprays 256 SYNs), the initiator never
+    /// coordinates with an unentitled peer: not a single round, not extra
+    /// rounds, not the punch task. No port, mapping, spray, dial or RPC stub.
+    #[tokio::test(start_paused = true)]
+    async fn initiator_never_coordinates_a_faketcp_round_with_an_unentitled_peer() {
+        let events = Events::default();
+        let peer_source = Arc::new(EntitlementPeerSource {
+            entitled: vec![7],
+            candidates: vec![TcpPunchCandidate {
+                peer_id: 8,
+                tcp_nat_type: NatType::Symmetric,
+                feature_flag: None,
+                has_direct_connection: false,
+                has_recent_traffic: true,
+            }],
+            faketcp: true,
+            punch: SPRAY_ON,
+            ..Default::default()
+        });
+        let data = Arc::new(initiator_with(
+            TestHost::new(true, events.clone()),
+            peer_source.clone(),
+        ));
+        // Entitled, this peer would get a spraying FakeTCP round.
+        assert_eq!(data.offered_round(8).await, (PunchMode::FakeTcp, true));
+
+        let error = data.do_punch_as_initiator(8).await.unwrap_err();
+        assert!(
+            error.to_string().contains("not entitled for direct TCP"),
+            "{error:#}"
+        );
+        data.punch_extra_rounds(8, 4).await;
+        tokio::time::timeout(Duration::from_secs(5), data.clone().punch_as_initiator(8))
+            .await
+            .expect("the punch task ends at once")
+            .unwrap();
+
+        let seen = recorded(&events);
+        assert!(seen.is_empty(), "{seen:?}");
+        assert_eq!(peer_source.rpc_stubs.load(Ordering::Relaxed), 0);
+        // Not counted as a punch failure either.
+        assert_eq!(data.backoff.remaining(8, Duration::ZERO), Duration::ZERO);
+    }
+
+    /// FakeTCP port, S2: the check runs again before every later round, so a
+    /// credential revoked after a failed FakeTCP round gets no further round.
+    #[tokio::test(start_paused = true)]
+    async fn initiator_stops_coordinating_rounds_once_the_peer_is_revoked() {
+        let events = Events::default();
+        let mut host = TestHost::new(true, events.clone());
+        host.fail_fake_connect = true;
+        host.fail_fake_listen = true;
+        let peers = Arc::new(RevocablePeers {
+            inner: TestPeers {
+                enabled: true,
+                punch: FakeTcpPunchOptions::default(),
+                events: events.clone(),
+                supported_version: Some(1),
+                responder: None,
+                peer_nat_type: NatType::PortRestricted,
+            },
+            entitled: AtomicBool::new(true),
+        });
+        let data = Arc::new(initiator_with(host, peers.clone()));
+        let exchanges = |events: &Events| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    matches!(event, Event::Exchange(request)
+                    if request.faketcp_version == Some(1))
+                })
+                .count()
+        };
+
+        let task = tokio::spawn(data.clone().punch_as_initiator(2));
+        while exchanges(&events) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Revoked while the first round fails or its backoff runs.
+        peers.entitled.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(600), task)
+            .await
+            .expect("the punch task ends after the revocation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exchanges(&events), 1);
+
+        // Extra rounds requested for a revoked peer coordinate nothing.
+        data.punch_extra_rounds(2, 4).await;
+        assert_eq!(exchanges(&events), 1);
     }
 
     #[test]
