@@ -63,6 +63,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                     udp_nat_type,
                     tcp_nat_type,
                     feature_flag: route.feature_flag,
+                    supports_faketcp_punch: route.supports_faketcp_punch,
                     has_direct_connection: peer_map.has_peer(route.peer_id),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
@@ -180,15 +181,13 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .map(|info| info.tcp_nat_type)
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
-                // Read before `feature_flag` moves out of the route.
-                has_direct_connection: if faketcp_first
-                    && super::policy::peer_supports_faketcp_punch(route.feature_flag.as_ref())
-                {
+                feature_flag: route.feature_flag,
+                supports_faketcp_punch: route.supports_faketcp_punch,
+                has_direct_connection: if faketcp_first && route.supports_faketcp_punch {
                     peer_map.has_peer_beyond_udp_punch(route.peer_id)
                 } else {
                     peer_map.has_peer(route.peer_id)
                 },
-                feature_flag: route.feature_flag,
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()

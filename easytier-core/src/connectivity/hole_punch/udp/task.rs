@@ -11,9 +11,7 @@ use crate::{
 
 use super::{
     super::{
-        policy::{
-            peer_supports_faketcp_punch, should_background_p2p_with_peer, should_try_p2p_with_peer,
-        },
+        policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
         tcp::is_symmetric_tcp_nat,
     },
     UdpNatType,
@@ -25,6 +23,9 @@ pub struct UdpPunchCandidate {
     pub udp_nat_type: NatType,
     pub tcp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
+    /// Giga: the peer advertises FakeTCP punching (the top-level
+    /// `RoutePeerInfo::supports_faketcp_punch`).
+    pub supports_faketcp_punch: bool,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
 }
@@ -71,10 +72,9 @@ impl UdpFallbackGate {
                     return false;
                 }
                 let since = *relayed_since.entry(candidate.peer_id).or_insert(now);
-                let faketcp_impossible =
-                    !peer_supports_faketcp_punch(candidate.feature_flag.as_ref())
-                        || (is_symmetric_tcp_nat(my_tcp_nat_type)
-                            && is_symmetric_tcp_nat(candidate.tcp_nat_type));
+                let faketcp_impossible = !candidate.supports_faketcp_punch
+                    || (is_symmetric_tcp_nat(my_tcp_nat_type)
+                        && is_symmetric_tcp_nat(candidate.tcp_nat_type));
                 faketcp_impossible
                     || udp_only(candidate.peer_id)
                     || now.duration_since(since) >= UDP_FALLBACK_AFTER
@@ -160,6 +160,7 @@ mod tests {
             udp_nat_type,
             tcp_nat_type: NatType::FullCone,
             feature_flag: Some(PeerFeatureFlag::default()),
+            supports_faketcp_punch: false,
             has_direct_connection: false,
             has_recent_traffic: false,
         }
@@ -269,10 +270,7 @@ mod tests {
     /// A peer that advertises FakeTCP punching, as a node with FakeTCP on does.
     fn capable(peer_id: PeerId, udp_nat_type: NatType) -> UdpPunchCandidate {
         UdpPunchCandidate {
-            feature_flag: Some(PeerFeatureFlag {
-                supports_faketcp_punch: true,
-                ..Default::default()
-            }),
+            supports_faketcp_punch: true,
             ..candidate(peer_id, udp_nat_type)
         }
     }
@@ -416,7 +414,7 @@ mod tests {
 
         // The peer restarts without FakeTCP: its route now lacks the bit.
         let restarted = UdpPunchCandidate {
-            feature_flag: Some(PeerFeatureFlag::default()),
+            supports_faketcp_punch: false,
             ..peer
         };
         assert_eq!(

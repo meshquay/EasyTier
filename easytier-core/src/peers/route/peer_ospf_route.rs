@@ -39,7 +39,7 @@ use crate::{
         PeerPacketFilter,
         context::{
             ArcPeerContext, NetworkIdentity as CoreNetworkIdentity, PeerContext, PeerContextEvent,
-            TrustedKeyMetadata, TrustedKeySource,
+            TrustedKeyMetadata, TrustedKeySource, advertises_faketcp_punch,
         },
         peer_rpc::PeerRpcManager,
         public_ipv6::{
@@ -91,9 +91,14 @@ const AVOID_RELAY_COST: usize = i32::MAX as usize;
 /// its own network, still forwards. A node with `disable_relay_data` drops
 /// forwarded data, so its edges cost twice as much: when no direct path exists
 /// the route goes through a node that forwards instead of one that would drop it.
-fn avoid_relay_cost(flags: Option<crate::proto::common::PeerFeatureFlag>) -> usize {
-    match flags {
-        Some(flags) if flags.avoid_relay_data && flags.drops_relay_data => 2 * AVOID_RELAY_COST,
+/// The drop bit is the top-level `RoutePeerInfo::drops_relay_data`, which a
+/// 2.6.3 node relaying a credential peer's info keeps.
+fn avoid_relay_cost(info: Option<&RoutePeerInfo>) -> usize {
+    let Some(info) = info else {
+        return 0;
+    };
+    match info.feature_flag {
+        Some(flags) if flags.avoid_relay_data && info.drops_relay_data => 2 * AVOID_RELAY_COST,
         Some(flags) if flags.avoid_relay_data => AVOID_RELAY_COST,
         _ => 0,
     }
@@ -206,7 +211,7 @@ impl OspfRouteSnapshotLookup<'_> {
     }
 
     fn avoid_relay_cost(&self, peer_id: PeerId) -> usize {
-        avoid_relay_cost(self.peer_info(peer_id).and_then(|x| x.feature_flag))
+        avoid_relay_cost(self.peer_info(peer_id))
     }
 }
 
@@ -770,6 +775,9 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         trusted_credential_pubkeys: Vec::new(),
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
+
+        supports_faketcp_punch: false,
+        drops_relay_data: false,
     }
 }
 
@@ -782,6 +790,7 @@ pub fn new_updated_self_route_peer_info(
 ) -> RoutePeerInfo {
     let stun_info = context.stun_info();
     let network_identity = context.network_identity();
+    let flags = context.flags();
     let ipv4 = context.ipv4();
     let noise_static_pubkey = context
         .secure_mode()
@@ -808,6 +817,9 @@ pub fn new_updated_self_route_peer_info(
 
         easytier_version: context.easytier_version(),
         feature_flag: Some(context.feature_flags()),
+        // Giga: top-level, so a 2.6.3 node relaying this info keeps them.
+        supports_faketcp_punch: advertises_faketcp_punch(&flags),
+        drops_relay_data: flags.disable_relay_data,
         peer_route_id,
         network_length: ipv4
             .as_ref()
@@ -6544,9 +6556,9 @@ mod tests {
             let mut info = peer(peer_id);
             info.info.feature_flag = Some(crate::proto::common::PeerFeatureFlag {
                 avoid_relay_data: true,
-                drops_relay_data,
                 ..Default::default()
             });
+            info.info.drops_relay_data = drops_relay_data;
             info
         };
 
@@ -6578,6 +6590,19 @@ mod tests {
             assert_eq!(to_host.next_hop_peer_id, 4);
             assert_eq!(to_host.path_latency, 44 + 52);
             assert_eq!(table.get_next_hop(3).unwrap().next_hop_peer_id, 3);
+        }
+
+        // Without the drop bits, as when a 2.6.3 node strips them from the
+        // nested feature flags, the cheaper path to 2 runs through 3, which
+        // drops the data: the bits must reach this node.
+        let mut stripped = snapshot.clone();
+        for info in &mut stripped.peer_infos {
+            info.info.drops_relay_data = false;
+        }
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &stripped, policy, &Latency);
+            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 3);
         }
     }
 }

@@ -144,8 +144,6 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
-            drops_relay_data: flags.disable_relay_data,
-            supports_faketcp_punch: advertises_faketcp_punch(&flags),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -203,7 +201,7 @@ impl PeerRuntimeSnapshot {
 }
 
 /// Giga: whether this node advertises FakeTCP punching to its peers
-/// (`PeerFeatureFlag::supports_faketcp_punch`). FakeTCP rounds run inside TCP
+/// (`RoutePeerInfo::supports_faketcp_punch`). FakeTCP rounds run inside TCP
 /// hole punching, so the bit needs both switches. Peers then offer FakeTCP
 /// rounds only to a node with the bit, and hold UDP punching back only between
 /// two such nodes.
@@ -855,8 +853,6 @@ impl PeerContext for CorePeerContext {
         let mut flags = snapshot.runtime.feature_flags;
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
-        flags.drops_relay_data = snapshot.flags.disable_relay_data;
-        flags.supports_faketcp_punch = advertises_faketcp_punch(&snapshot.flags);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags
     }
@@ -1382,6 +1378,19 @@ pub(crate) mod tests {
         assert!(!context.feature_flags().avoid_relay_data);
     }
 
+    /// The route info this node sends, built from a live context on `flags`.
+    fn self_route_info(flags: Flags) -> crate::proto::peer_rpc::RoutePeerInfo {
+        let context = CorePeerContext::new(
+            submitted_config(PeerRuntimeSnapshot::new(
+                PeerRuntimeSnapshot::default().runtime,
+                flags,
+            )),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        crate::peers::route::peer_ospf_route::new_updated_self_route_peer_info(1, 0, &context, None)
+    }
+
     #[test]
     fn faketcp_punch_bit_needs_faketcp_and_tcp_hole_punching() {
         let cases = [
@@ -1394,36 +1403,34 @@ pub(crate) mod tests {
             let mut flags = Flags::defaults();
             flags.enable_faketcp_hole_punching = faketcp;
             flags.disable_tcp_hole_punching = tcp_punch_disabled;
-
-            let snapshot =
-                PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
             assert_eq!(
-                snapshot.runtime.feature_flags.supports_faketcp_punch, expected,
+                advertises_faketcp_punch(&flags),
+                expected,
                 "{faketcp} {tcp_punch_disabled}"
             );
 
-            // The live context reads the submitted flags, whatever the
-            // snapshot's stored feature flags say.
-            let context = CorePeerContext::new(
-                submitted_config(PeerRuntimeSnapshot::new(
-                    PeerRuntimeSnapshot::default().runtime,
-                    flags,
-                )),
-                Arc::new(()),
-                test_core_context_adapters(Arc::new(())),
-            );
+            // The bit travels as a top-level route field.
             assert_eq!(
-                context.feature_flags().supports_faketcp_punch,
+                self_route_info(flags).supports_faketcp_punch,
                 expected,
                 "{faketcp} {tcp_punch_disabled}"
             );
         }
-        assert!(
-            !PeerRuntimeSnapshot::from_host_input(host_snapshot_input(Flags::defaults(), None))
-                .runtime
-                .feature_flags
-                .supports_faketcp_punch
-        );
+        assert!(!self_route_info(Flags::defaults()).supports_faketcp_punch);
+    }
+
+    #[test]
+    fn drop_bit_follows_disable_relay_data_as_a_top_level_route_field() {
+        for disable_relay_data in [false, true] {
+            let mut flags = Flags::defaults();
+            flags.disable_relay_data = disable_relay_data;
+            let info = self_route_info(flags);
+            assert_eq!(info.drops_relay_data, disable_relay_data);
+            assert_eq!(
+                info.feature_flag.unwrap().avoid_relay_data,
+                disable_relay_data
+            );
+        }
     }
 
     #[tokio::test]

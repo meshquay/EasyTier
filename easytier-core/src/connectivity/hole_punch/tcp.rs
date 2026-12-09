@@ -64,6 +64,11 @@ pub struct TcpPunchCandidate {
     pub peer_id: PeerId,
     pub tcp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
+    /// Giga: the peer advertises FakeTCP punching (the top-level
+    /// `RoutePeerInfo::supports_faketcp_punch`). A peer without it, such as
+    /// every client on the 2.6.3 core, gets the punching it had before
+    /// FakeTCP: UDP at once and ordinary TCP.
+    pub supports_faketcp_punch: bool,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
 }
@@ -1256,9 +1261,9 @@ where
             .await
             .into_iter()
             .find(|candidate| candidate.peer_id == dst_peer_id);
-        let peer_capable = peer.as_ref().is_some_and(|candidate| {
-            super::policy::peer_supports_faketcp_punch(candidate.feature_flag.as_ref())
-        });
+        let peer_capable = peer
+            .as_ref()
+            .is_some_and(|candidate| candidate.supports_faketcp_punch);
         let offered_mode = PunchMode::negotiate(
             self.peer_source.faketcp_hole_punching_enabled() && peer_capable,
             self.host.supports_faketcp_hole_punch(),
@@ -2265,10 +2270,8 @@ mod tests {
                     // A peer that answers with a FakeTCP version is a FakeTCP node
                     // and advertises the bit; `supported_version: None` emulates a
                     // node without FakeTCP (the 2.6.3 clients), which has neither.
-                    feature_flag: Some(PeerFeatureFlag {
-                        supports_faketcp_punch: self.supported_version.is_some(),
-                        ..Default::default()
-                    }),
+                    feature_flag: None,
+                    supports_faketcp_punch: self.supported_version.is_some(),
                     has_direct_connection: false,
                     has_recent_traffic: true,
                 })

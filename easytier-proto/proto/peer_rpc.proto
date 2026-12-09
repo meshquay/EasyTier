@@ -50,6 +50,21 @@ message RoutePeerInfo {
 
   optional common.Ipv6Inet ipv6_public_addr_prefix = 22;
   optional common.Ipv6Inet ipv6_public_addr_lease = 24;
+
+  // Giga-only fields, not in upstream EasyTier or StreamTier, numbered far
+  // above the upstream ones so a later upstream field cannot collide. They
+  // sit at the top level on purpose: a 2.6.3 node that relays a credential
+  // peer's route info rebuilds the nested feature_flag from its own schema
+  // and loses unknown fields there, but keeps unknown top-level fields. Older
+  // nodes ignore both. See docs/giga-proto-reservations.md.
+
+  // This node punches FakeTCP and offers it to peers that set this bit too
+  // (formerly PeerFeatureFlag field 1001).
+  bool supports_faketcp_punch = 1101;
+  // Set with disable_relay_data: the node drops data it would forward, while
+  // feature_flag.avoid_relay_data alone only asks routes to prefer other
+  // paths (formerly PeerFeatureFlag field 12).
+  bool drops_relay_data = 1102;
 }
 
 message PeerIdVersion {

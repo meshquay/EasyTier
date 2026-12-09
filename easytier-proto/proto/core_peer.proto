@@ -63,6 +63,9 @@ message Route {
   common.Ipv6Inet ipv6_addr = 15;
   common.Ipv6Inet public_ipv6_addr = 16;
   common.Ipv6Inet ipv6_public_addr_prefix = 17;
+
+  // Giga: RoutePeerInfo.supports_faketcp_punch, under the same number.
+  bool supports_faketcp_punch = 1101;
 }
 
 message PublicIpv6LeaseInfo {
