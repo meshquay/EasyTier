@@ -5659,6 +5659,115 @@ pub(crate) mod direct_tcp_entitlement_tests {
         }
         admin.clear_resources().await;
     }
+
+    /// The labels a FakeTCP hole-punched link carries (`faketcp_<driver>`).
+    const FAKETCP_LINK_TYPES: [&str; 3] =
+        ["faketcp_windivert", "faketcp_pnet", "faketcp_linux_bpf"];
+
+    /// FakeTCP port, S4: a FakeTCP-punched link (origin `TcpHolePunch`,
+    /// type `faketcp_<driver>`) from a credential without the group, or with
+    /// a revoked credential that had it, is refused at admission. The gate
+    /// keys on the link's origin and the handshake key, not on its type.
+    #[tokio::test]
+    async fn admission_refuses_faketcp_punched_link_without_group_or_when_revoked() {
+        let admin = start_admin(51).await;
+        for tunnel_type in FAKETCP_LINK_TYPES {
+            let (node, _) = start_credential_node(&admin, &["ordinary"]).await;
+            let (server, _) = connect(
+                &node,
+                PeerConnectionOrigin::TcpHolePunch,
+                &admin,
+                PeerConnectionOrigin::TcpHolePunch,
+                tunnel_type,
+            )
+            .await;
+            assert_entitlement_denied(server, tunnel_type);
+            assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+
+            let (node, credential_id) =
+                start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+            assert!(
+                admin
+                    .credential_manager()
+                    .revoke_credential(&credential_id)
+                    .unwrap()
+            );
+            admin.notify_credential_changed();
+            let (server, _) = connect(
+                &node,
+                PeerConnectionOrigin::TcpHolePunch,
+                &admin,
+                PeerConnectionOrigin::TcpHolePunch,
+                tunnel_type,
+            )
+            .await;
+            assert!(
+                server.is_err(),
+                "{tunnel_type}: revoked credential admitted"
+            );
+            assert!(!admin.get_peer_map().has_peer(node.my_peer_id()));
+            node.clear_resources().await;
+        }
+
+        // The entitled case is admitted, so the refusals above are the gate.
+        let (node, _) = start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+        let (server, client) = connect(
+            &node,
+            PeerConnectionOrigin::TcpHolePunch,
+            &admin,
+            PeerConnectionOrigin::TcpHolePunch,
+            "faketcp_windivert",
+        )
+        .await;
+        server.expect("entitled FakeTCP-punched link");
+        client.expect("entitled FakeTCP-punched link");
+        node.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    /// FakeTCP port, S8: revoking a credential closes its existing
+    /// FakeTCP-punched link the same way it closes a UDP-punched one. The
+    /// credential GC routine (`close_untrusted_credential_peers`, every
+    /// second) closes the peer by its handshake key, whatever the transport.
+    #[tokio::test]
+    async fn revoking_a_credential_closes_its_faketcp_link_like_a_udp_link() {
+        let admin = start_admin(52).await;
+        let mut nodes = Vec::new();
+        for (origin, tunnel_type) in [
+            (PeerConnectionOrigin::TcpHolePunch, "faketcp_windivert"),
+            (PeerConnectionOrigin::UdpHolePunch, "udp"),
+        ] {
+            let (node, credential_id) =
+                start_credential_node(&admin, &[DIRECT_TCP_ENTITLEMENT_GROUP]).await;
+            let (server, client) = connect(&node, origin, &admin, origin, tunnel_type).await;
+            server.expect(tunnel_type);
+            client.expect(tunnel_type);
+            assert!(admin.get_peer_map().has_peer(node.my_peer_id()));
+            nodes.push((node, credential_id, tunnel_type));
+        }
+
+        for (node, credential_id, tunnel_type) in &nodes {
+            assert!(
+                admin
+                    .credential_manager()
+                    .revoke_credential(credential_id)
+                    .unwrap()
+            );
+            admin.notify_credential_changed();
+            let node_id = node.my_peer_id();
+            wait_until(tunnel_type, || {
+                let admin = admin.clone();
+                async move { !admin.get_peer_map().has_peer(node_id) }
+            })
+            .await;
+        }
+
+        for (node, _, _) in nodes {
+            node.clear_resources().await;
+        }
+        admin.clear_resources().await;
+    }
 }
 
 /// Giga 89537c2: a latency-first packet to a directly connected peer takes the
