@@ -1,15 +1,16 @@
-//! What a TCP or FakeTCP hole-punch round may dial or spray at (plan item
-//! H1, "dial anywhere").
+//! What a TCP, FakeTCP or UDP hole-punch round may dial or send to (plan
+//! item H1, "dial anywhere").
 //!
-//! A punch round dials, or sprays SYNs at, the mapped address the peer sent.
-//! Without these checks a peer that is allowed to punch could make this node
-//! send to a LAN address, to the overlay, to a local service or to a third
-//! party: up to 1,000 dials in a sweep round and 256 SYNs in a spray round.
-//! So a punch target must be a global unicast IPv4 address.
+//! A punch round dials, sprays SYNs or sends UDP punch packets to addresses
+//! the peer sent. Without these checks a peer that is allowed to punch could
+//! make this node send to a LAN address, to the overlay, to a local service or
+//! to a third party: up to 1,000 dials in a sweep round, 256 SYNs in a spray
+//! round, and over a thousand UDP packets per request. So a punch target must
+//! be a global unicast IPv4 address.
 //!
 //! IPv6 targets are refused in every round: punching is IPv4-only here (the
-//! TCP initiator maps an IPv4 bind), as it was in Giga's 2.6.3, so nothing is
-//! lost.
+//! TCP initiator maps an IPv4 bind; UDP punch sockets and `public_ips` are
+//! IPv4), as it was in Giga's 2.6.3, so nothing is lost.
 //!
 //! How many rounds may run is `round_limits`'s business.
 #![cfg_attr(not(feature = "tcp-hole-punch"), allow(dead_code))]
@@ -193,6 +194,44 @@ pub(crate) fn check_peer_addr(
         );
         anyhow::anyhow!("TCP hole-punch mapped address refused: {refusal}")
     })
+}
+
+/// Checks a UDP punch target the peer sent, before any packet goes to it.
+pub(crate) fn check_udp_target(addr: SocketAddr) -> anyhow::Result<()> {
+    let rules = Rules {
+        lab: lab(),
+        overlay: None,
+    };
+    check(addr, &rules).map_err(|refusal| {
+        tracing::info!(%addr, %refusal, "UDP hole-punch target refused");
+        anyhow::anyhow!("UDP hole-punch target refused: {refusal}")
+    })
+}
+
+/// The UDP punch target addresses the peer sent that pass the checks, in
+/// order. Refuses the request, before any packet is sent, if none passes.
+pub(crate) fn udp_target_ips(ips: &[Ipv4Addr]) -> anyhow::Result<Vec<Ipv4Addr>> {
+    let rules = Rules {
+        lab: lab(),
+        overlay: None,
+    };
+    let mut allowed = Vec::with_capacity(ips.len());
+    for ip in ips {
+        // Only the address is checked here, with a stand-in port: hard-sym
+        // ports are this node's, and the easy-sym port range comes from the
+        // request and is bounded by its handler.
+        match check(SocketAddr::new((*ip).into(), 1), &rules) {
+            Ok(()) => allowed.push(*ip),
+            Err(refusal) => {
+                tracing::info!(%ip, %refusal, "UDP hole-punch target address dropped");
+            }
+        }
+    }
+    anyhow::ensure!(
+        !allowed.is_empty(),
+        "UDP hole-punch request refused: no allowed target address"
+    );
+    Ok(allowed)
 }
 
 /// Tests that need the release-build rules for peer-sent targets switch them
@@ -408,12 +447,16 @@ mod tests {
         );
     }
 
-    /// Asserts that a release build refuses `target` for `refusal` as a TCP
-    /// or FakeTCP mapped address.
+    /// Asserts that a release build refuses `target` for `refusal`, as a TCP
+    /// or FakeTCP mapped address and as a UDP punch target.
     fn assert_release_refuses(target: SocketAddr, refusal: Refusal) {
         assert_eq!(check(target, &RELEASE), Err(refusal), "{target}");
         let _release = release_rules::on();
         assert!(check_peer_addr(Some(2), target, None).is_err(), "{target}");
+        assert!(check_udp_target(target).is_err(), "{target}");
+        if let (IpAddr::V4(ip), false) = (target.ip(), refusal == Refusal::PortZero) {
+            assert!(udp_target_ips(&[ip]).is_err(), "{target}");
+        }
     }
 
     /// One test per refused range or kind, so each shows up by name.
@@ -483,7 +526,52 @@ mod tests {
             let target = addr(text);
             assert_eq!(check(target, &RELEASE), Ok(()), "{text}");
             assert!(check_peer_addr(Some(2), target, None).is_ok(), "{text}");
+            assert!(check_udp_target(target).is_ok(), "{text}");
         }
+        let ips: Vec<Ipv4Addr> = public
+            .iter()
+            .map(|text| match addr(text).ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(udp_target_ips(&ips).unwrap(), ips);
+    }
+
+    #[test]
+    fn udp_target_lists_keep_only_allowed_addresses_in_order() {
+        let ip = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        // Lab rules (unit tests) let private and documentation targets
+        // through, not loopback.
+        assert_eq!(
+            udp_target_ips(&[ip("10.0.0.1"), ip("127.0.0.1"), ip("198.51.100.1")]).unwrap(),
+            [ip("10.0.0.1"), ip("198.51.100.1")]
+        );
+        let _release = release_rules::on();
+        let mixed = [
+            ip("10.0.0.1"),
+            ip("1.1.1.1"),
+            ip("127.0.0.1"),
+            ip("169.254.1.1"),
+            ip("8.8.8.8"),
+            ip("224.0.0.1"),
+            ip("100.64.0.1"),
+        ];
+        assert_eq!(
+            udp_target_ips(&mixed).unwrap(),
+            [ip("1.1.1.1"), ip("8.8.8.8")]
+        );
+        let refused = [
+            ip("192.168.1.1"),
+            ip("127.0.0.1"),
+            ip("169.254.1.1"),
+            ip("239.1.1.1"),
+            ip("255.255.255.255"),
+            ip("100.64.0.1"),
+        ];
+        let error = udp_target_ips(&refused).unwrap_err();
+        assert!(error.to_string().contains("no allowed target"), "{error}");
+        assert!(udp_target_ips(&[]).is_err());
     }
 
     #[test]
@@ -512,9 +600,12 @@ mod tests {
         let overlay = Some("1.2.3.4/24".parse().unwrap());
         // Unit tests run with the lab rules.
         assert!(check_peer_addr(Some(2), addr("10.0.0.5:31000"), None).is_ok());
+        assert!(check_udp_target(addr("10.0.0.5:31000")).is_ok());
         {
             let _release = release_rules::on();
             assert!(check_peer_addr(Some(2), addr("10.0.0.5:31000"), None).is_err());
+            assert!(check_udp_target(addr("10.0.0.5:31000")).is_err());
+            assert!(udp_target_ips(&["10.0.0.5".parse().unwrap()]).is_err());
             assert!(check_peer_addr(Some(2), addr("1.2.3.9:31000"), None).is_ok());
             let error = check_peer_addr(Some(2), addr("1.2.3.9:31000"), overlay).unwrap_err();
             assert!(error.to_string().contains("virtual network"), "{error}");

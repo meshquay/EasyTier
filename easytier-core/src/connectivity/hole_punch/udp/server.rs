@@ -18,7 +18,10 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    connectivity::{hole_punch::port_mapping::UdpPortMappingLease, stun::StunInfoProvider},
+    connectivity::{
+        hole_punch::{mapped_addr, port_mapping::UdpPortMappingLease},
+        stun::StunInfoProvider,
+    },
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
     socket::{ListenerConnectionCounter, udp::VirtualUdpSocket},
 };
@@ -161,6 +164,8 @@ where
             tracing::warn!("send_punch_packet_easy_sym got zero len public ip");
             anyhow::bail!("send_punch_packet_easy_sym got zero len public ip");
         }
+        // H1: only global unicast targets get packets.
+        let public_ips = mapped_addr::udp_target_ips(&request.public_ips)?;
 
         let base_port_num = request.base_port_num;
         anyhow::ensure!(
@@ -190,7 +195,7 @@ where
             .collect::<Vec<_>>();
         tracing::debug!(
             ?ports,
-            public_ips = ?request.public_ips,
+            ?public_ips,
             "send_punch_packet_easy_sym send to ports"
         );
 
@@ -199,7 +204,7 @@ where
                 &ports,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                &public_ips,
                 0,
                 ports.len(),
             )
@@ -228,6 +233,8 @@ where
             tracing::warn!("try_punch_symmetric got zero len public ip");
             anyhow::bail!("try_punch_symmetric got zero len public ip");
         }
+        // H1: only global unicast targets get packets.
+        let public_ips = mapped_addr::udp_target_ips(&request.public_ips)?;
 
         let last_port_index = request.port_index as usize;
         let round = request.round.max(1);
@@ -242,7 +249,7 @@ where
                 &self.shuffled_port_vec,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                &public_ips,
                 last_port_index,
                 max_k2 as usize,
             )
@@ -293,6 +300,8 @@ where
         request: SendPunchPacketCone,
     ) -> Result<(), UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        // H1: only a global unicast target gets packets.
+        mapped_addr::check_udp_target(request.dest_addr).map_err(Self::anyhow_to_signal_error)?;
         let (listener, observer) = self
             .common
             .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
@@ -898,6 +907,13 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> anyhow::Result<SendPunchPacketBothEasySymResponse> {
         tracing::info!("send_punch_packet_both_easy_sym start");
+        // H1: only a global unicast target gets packets. A port past
+        // u16::MAX is malformed and refused as port 0.
+        let target = SocketAddr::V4(SocketAddrV4::new(
+            request.public_ip,
+            u16::try_from(request.dst_port_num).unwrap_or(0),
+        ));
+        mapped_addr::check_udp_target(target)?;
         let busy_resp = Ok(SendPunchPacketBothEasySymResponse {
             is_busy: true,
             base_mapped_addr: None,
@@ -938,16 +954,7 @@ where
             let start_time = Instant::now();
             let wait_time_ms = request.wait_time_ms.min(8000);
             while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
-                if let Err(e) = udp_array
-                    .send_with_all(
-                        &punch_packet,
-                        SocketAddr::V4(SocketAddrV4::new(
-                            request.public_ip,
-                            request.dst_port_num as u16,
-                        )),
-                    )
-                    .await
-                {
+                if let Err(e) = udp_array.send_with_all(&punch_packet, target).await {
                     tracing::error!(?e, "failed to send hole punch packet");
                     break;
                 }
@@ -1815,5 +1822,238 @@ mod tests {
             .unwrap();
         assert!(busy_response.is_busy);
         assert!(busy_response.base_mapped_addr.is_none());
+    }
+
+    /// Targets a release build refuses: private, CGNAT, loopback, link-local,
+    /// multicast and broadcast.
+    const REFUSED_TARGET_IPS: [Ipv4Addr; 7] = [
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 5),
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(169, 254, 1, 1),
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(255, 255, 255, 255),
+    ];
+    const PUBLIC_TARGET_IPS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+
+    /// A server with one listener, that listener's socket and its mapped
+    /// address.
+    async fn h1_sym_server(
+        port: u16,
+    ) -> (
+        UdpHolePunchServer<MockRuntime, MockSink>,
+        Arc<MockSocket>,
+        SocketAddr,
+    ) {
+        let listener = listener(port, Vec::new());
+        let socket = listener.socket.clone();
+        let listener_mapped_addr = listener.mapped_addr;
+        let server = UdpHolePunchServer::new(
+            Arc::new(MockRuntime::new(vec![listener])),
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.common.select_listener(false, false).await.unwrap();
+        (server, socket, listener_mapped_addr)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h1_udp_sym_punch_sends_nothing_when_every_target_is_refused() {
+        let _release = mapped_addr::release_rules::on();
+        let (server, socket, listener_mapped_addr) = h1_sym_server(10020).await;
+        let mut lists = vec![REFUSED_TARGET_IPS.to_vec()];
+        lists.extend(REFUSED_TARGET_IPS.iter().map(|ip| vec![*ip]));
+        for public_ips in lists {
+            let error = server
+                .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
+                    listener_mapped_addr,
+                    public_ips: public_ips.clone(),
+                    transaction_id: 9,
+                    base_port_num: 10000,
+                    max_port_num: 4,
+                    is_incremental: true,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("refused"), "{error}");
+            let error = server
+                .send_punch_packet_hard_sym_inner(SendPunchPacketHardSym {
+                    listener_mapped_addr,
+                    public_ips: public_ips.clone(),
+                    transaction_id: 9,
+                    round: 1,
+                    port_index: 0,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("refused"), "{error}");
+            assert!(socket.sent.lock().await.is_empty(), "{public_ips:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h1_udp_sym_punch_sends_only_to_allowed_targets_in_a_mixed_list() {
+        let _release = mapped_addr::release_rules::on();
+        let (server, socket, listener_mapped_addr) = h1_sym_server(10021).await;
+        let public_ips = vec![
+            REFUSED_TARGET_IPS[0],
+            PUBLIC_TARGET_IPS[0],
+            REFUSED_TARGET_IPS[3],
+            PUBLIC_TARGET_IPS[1],
+        ];
+        let only_public = |sent: &[(Vec<u8>, SocketAddr)]| {
+            for ip in PUBLIC_TARGET_IPS {
+                assert!(sent.iter().any(|(_, addr)| addr.ip() == ip), "{ip}");
+            }
+            for (_, addr) in sent {
+                assert!(
+                    PUBLIC_TARGET_IPS.iter().any(|ip| addr.ip() == *ip),
+                    "sent to a refused target {addr}"
+                );
+            }
+        };
+
+        server
+            .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
+                listener_mapped_addr,
+                public_ips: public_ips.clone(),
+                transaction_id: 9,
+                base_port_num: 10000,
+                max_port_num: 4,
+                is_incremental: true,
+            })
+            .await
+            .unwrap();
+        {
+            let sent = socket.sent.lock().await;
+            // A budget of 4 (port, address) pairs, 3 packets each, twice.
+            assert_eq!(sent.len(), 4 * 3 * 2);
+            only_public(sent.as_slice());
+        }
+        socket.sent.lock().await.clear();
+
+        server
+            .send_punch_packet_hard_sym_inner(SendPunchPacketHardSym {
+                listener_mapped_addr,
+                public_ips,
+                transaction_id: 9,
+                round: 1,
+                port_index: 0,
+            })
+            .await
+            .unwrap();
+        only_public(socket.sent.lock().await.as_slice());
+    }
+
+    #[tokio::test]
+    async fn h1_udp_cone_punch_refuses_a_non_global_dest_before_any_packet() {
+        let _release = mapped_addr::release_rules::on();
+        let runtime = Arc::new(MockRuntime::new(vec![listener(10022, Vec::new())]));
+        let server = UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        let selected = server
+            .select_punch_listener(SelectPunchListener {
+                force_new: false,
+                prefer_port_mapping: false,
+                transaction_id: None,
+            })
+            .await
+            .unwrap();
+        let socket = server
+            .common
+            .find_listener(&selected.listener_mapped_addr)
+            .await
+            .unwrap();
+        let request = |dest_addr: SocketAddr| SendPunchPacketCone {
+            listener_mapped_addr: selected.listener_mapped_addr,
+            dest_addr,
+            transaction_id: 9,
+            packet_count_per_batch: 2,
+            packet_batch_count: 1,
+            packet_interval_ms: 0,
+        };
+        let mut refused: Vec<SocketAddr> = REFUSED_TARGET_IPS
+            .iter()
+            .map(|ip| SocketAddr::from((*ip, 20000)))
+            .collect();
+        refused.extend([
+            "[::1]:20000".parse::<SocketAddr>().unwrap(),
+            "[fe80::1]:20000".parse::<SocketAddr>().unwrap(),
+            "[2001:4860:4860::8888]:20000"
+                .parse::<SocketAddr>()
+                .unwrap(),
+            "1.1.1.1:0".parse::<SocketAddr>().unwrap(),
+        ]);
+        for dest_addr in refused {
+            let error = server
+                .send_punch_packet_cone(request(dest_addr))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("refused"),
+                "{dest_addr}: {error}"
+            );
+            assert!(socket.sent.lock().await.is_empty(), "{dest_addr}");
+        }
+
+        // A public target still gets its packets.
+        let dest_addr = SocketAddr::from((PUBLIC_TARGET_IPS[0], 20000));
+        server
+            .send_punch_packet_cone(request(dest_addr))
+            .await
+            .unwrap();
+        let sent = socket.sent.lock().await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|(_, addr)| *addr == dest_addr));
+        drop(sent);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn h1_udp_both_easy_sym_refuses_a_non_global_target_before_any_socket() {
+        let _release = mapped_addr::release_rules::on();
+        let runtime = Arc::new(MockRuntime::new(Vec::new()));
+        let sink = Arc::new(MockSink::default());
+        let common = Arc::new(UdpHolePunchServerCommon::new(runtime, mock_stun(), sink));
+        let server = UdpBothEasySymPunchServer::new(common);
+        let request = |public_ip: Ipv4Addr, dst_port_num: u32| SendPunchPacketBothEasySym {
+            udp_socket_count: 1,
+            public_ip,
+            transaction_id: 9,
+            dst_port_num,
+            wait_time_ms: 0,
+        };
+        let mut refused: Vec<_> = REFUSED_TARGET_IPS
+            .iter()
+            .map(|ip| request(*ip, 20000))
+            .collect();
+        refused.push(request(PUBLIC_TARGET_IPS[0], 0));
+        refused.push(request(PUBLIC_TARGET_IPS[0], u16::MAX as u32 + 20000));
+        for request in refused {
+            let error = server
+                .send_punch_packet_both_easy_sym(request.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("refused"),
+                "{request:?}: {error}"
+            );
+            // No punch task, so no socket array and no packet.
+            assert!(server.task.lock().await.is_none(), "{request:?}");
+        }
+
+        let response = server
+            .send_punch_packet_both_easy_sym(request(PUBLIC_TARGET_IPS[1], 20000))
+            .await
+            .unwrap();
+        assert!(!response.is_busy);
+        server.stop().await;
     }
 }
