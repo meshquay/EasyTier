@@ -46,6 +46,20 @@ use serde::Serialize;
 #[cfg(target_os = "windows")]
 windows_service::define_windows_service!(ffi_service_main, win_service_main);
 
+/// Service name the Giga Portal gateway registers the core under. The service
+/// dispatcher and the control handler use it when the SCM passes no name.
+#[cfg(any(target_os = "windows", test))]
+const DEFAULT_WINDOWS_SERVICE_NAME: &str = "GigaPortalGatewayCore";
+
+/// The name the SCM started this service under (its first argument), or
+/// [`DEFAULT_WINDOWS_SERVICE_NAME`].
+#[cfg(any(target_os = "windows", test))]
+fn windows_service_name(args: &[std::ffi::OsString]) -> std::ffi::OsString {
+    args.first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_WINDOWS_SERVICE_NAME.into())
+}
+
 fn set_prof_active(_active: bool) {
     #[cfg(feature = "jemalloc-prof")]
     {
@@ -1212,7 +1226,8 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
     use tokio::sync::Notify;
     use windows_service::{service::*, service_control_handler::*};
 
-    _ = win_service_set_work_dir(&arg[0]);
+    let service_name = windows_service_name(&arg);
+    _ = win_service_set_work_dir(&service_name);
 
     let cli = parse_cli();
 
@@ -1228,7 +1243,7 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
-    let status_handle = register(String::new(), event_handler).expect("register service fail");
+    let status_handle = register(service_name, event_handler).expect("register service fail");
     let next_status = ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
@@ -1478,7 +1493,8 @@ pub async fn main() -> ExitCode {
     crate::utils::init_crypto_provider();
 
     #[cfg(target_os = "windows")]
-    match windows_service::service_dispatcher::start(String::new(), ffi_service_main) {
+    match windows_service::service_dispatcher::start(DEFAULT_WINDOWS_SERVICE_NAME, ffi_service_main)
+    {
         Ok(_) => std::thread::park(),
         Err(e) => {
             let should_panic = if let windows_service::Error::Winapi(ref io_error) = e {
@@ -1580,6 +1596,16 @@ mod tests {
     /// Parses the flags the way the binary does.
     fn parse_flags(argv: &[&str]) -> Result<FlagsPatch, clap::Error> {
         flags_from(&cli_command().try_get_matches_from(argv)?)
+    }
+
+    #[test]
+    fn windows_service_uses_the_giga_gateway_name_unless_the_scm_passes_one() {
+        assert_eq!(DEFAULT_WINDOWS_SERVICE_NAME, "GigaPortalGatewayCore");
+        assert_eq!(windows_service_name(&[]), "GigaPortalGatewayCore");
+        assert_eq!(
+            windows_service_name(&["CustomCore".into(), "--ignored".into()]),
+            "CustomCore"
+        );
     }
 
     #[test]
