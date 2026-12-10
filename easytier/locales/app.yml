@@ -212,6 +212,12 @@ core_clap:
   faketcp_tx_spacing_ms:
     en: "gap between those copies in milliseconds, at most 20 (default: 2)"
     zh-CN: "上述副本之间的间隔毫秒数，最多 20（默认 2）"
+  faketcp_tx_copies_max_len:
+    en: "largest datagram in bytes that gets those copies; larger ones are sent once, 0 copies every datagram (default: 0)"
+    zh-CN: "获得上述副本的最大数据报字节数；更大的数据报只发送一份，0 表示每个数据报都复制（默认 0）"
+  faketcp_ack_every:
+    en: "received FakeTCP segments one bare ACK may cover, 1-64, when nothing sent in between carried the acknowledgement; 1 acknowledges every segment (default: 1)"
+    zh-CN: "一个纯 ACK 最多可确认的已接收 FakeTCP 段数，1-64，期间发出的数据已携带确认时不再单独发送；1 表示每段都确认（默认 1）"
   disable_tcp_hole_punching:
     en: "disable tcp hole punching"
     zh-CN: "禁用TCP打洞功能"

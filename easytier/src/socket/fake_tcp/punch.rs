@@ -1386,6 +1386,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copies_skip_datagrams_over_the_size_limit() {
+        let (tun, _send) = MockTun::new();
+        let (mut socket, _incoming) = stack::Socket::capturing(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            "192.0.2.1:10000".parse().unwrap(),
+            None,
+        );
+        socket.set_tx_redundancy(stack::TxRedundancy::new(2, Duration::ZERO).with_max_len(16));
+        socket.finish_capture(90, 11, MacAddr::default());
+        let bulk = [7u8; 1200];
+        socket.try_send(b"input").unwrap();
+        socket.try_send(&bulk).unwrap();
+        socket.try_send(b"ack").unwrap();
+        // Small datagrams keep both copies; the bulk-sized one goes once, still
+        // numbered so a receiver of either version delivers each id once.
+        assert_eq!(
+            data_payloads(&tun),
+            [
+                redundant_envelope(0, b"input"),
+                redundant_envelope(0, b"input"),
+                redundant_envelope(1, &bulk),
+                redundant_envelope(2, b"ack"),
+                redundant_envelope(2, b"ack"),
+            ]
+        );
+    }
+
+    fn bare_acks(tun: &MockTun) -> Vec<u32> {
+        tun.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| parse_ip_packet(raw).unwrap().3)
+            .filter(|tcp| tcp.ack() && tcp.payload().is_empty())
+            .map(|tcp| tcp.ack_number().0 as u32)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_bare_ack_covers_several_segments_and_data_carries_it() {
+        let (tun, _send) = MockTun::new();
+        let (mut socket, incoming) = stack::Socket::capturing(
+            tun.clone(),
+            "192.0.2.2:20000".parse().unwrap(),
+            "192.0.2.1:10000".parse().unwrap(),
+            None,
+        );
+        socket.set_ack_every(4);
+        socket.finish_capture(90, 11, MacAddr::default());
+        let payload = envelope(b"data");
+        let len = payload.len() as u32;
+        let mut seq = 11;
+        let mut receive = async |count: usize| {
+            for _ in 0..count {
+                incoming
+                    .send(packet(seq, 90, TCP_FLAG_ACK, Some(&payload)))
+                    .unwrap();
+                seq += len;
+                let mut data = BytesMut::new();
+                assert_eq!(socket.recv(&mut data).await, Some(4));
+            }
+        };
+        receive(8).await;
+        assert_eq!(bare_acks(&tun), [11 + 4 * len, 11 + 8 * len]);
+        // Outgoing data carries the ACK, so the next three segments need none.
+        socket.try_send(b"reply").unwrap();
+        receive(3).await;
+        assert_eq!(bare_acks(&tun).len(), 2);
+        // A quiet spell longer than the ACK delay: the next segment is acked.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        receive(1).await;
+        assert_eq!(bare_acks(&tun).last(), Some(&(11 + 12 * len)));
+    }
+
+    #[tokio::test]
     async fn redundant_receive_delivers_each_datagram_once() {
         let (tun, _send) = MockTun::new();
         let (socket, incoming) = stack::Socket::capturing(

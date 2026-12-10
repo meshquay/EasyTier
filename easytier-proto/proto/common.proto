@@ -117,6 +117,13 @@ message Flags {
   uint32 faketcp_tx_copies = 54 [(easytier.flag) = { default: "1" }];
   // Gap between those copies in milliseconds (at most 20).
   uint32 faketcp_tx_spacing_ms = 55 [(easytier.flag) = { default: "2" }];
+  // Largest datagram in bytes that gets those copies; larger ones go once.
+  // 0 copies every datagram. With copies, a value such as 400 keeps them for
+  // input, control and inner TCP ACKs while a bulk transfer costs its size.
+  uint32 faketcp_tx_copies_max_len = 1001 [(easytier.flag) = { default: "0" }];
+  // Received segments one bare ACK may cover (1-64) when nothing sent in
+  // between carried the acknowledgement; 1 acknowledges every segment.
+  uint32 faketcp_ack_every = 1002 [(easytier.flag) = { default: "1" }];
 }
 
 

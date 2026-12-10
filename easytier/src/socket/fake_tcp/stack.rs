@@ -49,7 +49,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::broadcast;
 use tokio::time;
@@ -90,6 +90,8 @@ const MAX_TX_COPIES: u8 = 8;
 pub(super) struct TxRedundancy {
     copies: u8,
     spacing: time::Duration,
+    /// Largest datagram that gets the extra copies; 0 copies every datagram.
+    max_len: usize,
 }
 
 static CONFIGURED_TX_REDUNDANCY: std::sync::Mutex<Option<TxRedundancy>> =
@@ -109,11 +111,21 @@ impl TxRedundancy {
     pub(super) const SINGLE: Self = Self {
         copies: 1,
         spacing: time::Duration::ZERO,
+        max_len: 0,
     };
 
     #[cfg(test)]
     pub(super) fn new(copies: u8, spacing: time::Duration) -> Self {
-        Self { copies, spacing }
+        Self {
+            copies,
+            spacing,
+            max_len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_max_len(self, max_len: usize) -> Self {
+        Self { max_len, ..self }
     }
 
     fn clamped(copies: u8, spacing: time::Duration) -> Self {
@@ -124,6 +136,7 @@ impl TxRedundancy {
         Self {
             copies,
             spacing: spacing.min(time::Duration::from_millis(20)),
+            max_len: 0,
         }
     }
 
@@ -131,8 +144,62 @@ impl TxRedundancy {
         let configured = *CONFIGURED_TX_REDUNDANCY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        configured.unwrap_or(Self::SINGLE)
+        configured
+            .map(|redundancy| Self {
+                max_len: TX_COPIES_MAX_LEN.load(Ordering::Relaxed),
+                ..redundancy
+            })
+            .unwrap_or(Self::SINGLE)
     }
+
+    /// Copies of a datagram of `len` bytes. Datagrams over `max_len` go once:
+    /// a bulk transfer then costs its own size on the wire, while small
+    /// datagrams (input, control, inner TCP ACKs) keep their copies.
+    fn copies_for(&self, len: usize) -> u8 {
+        if self.max_len != 0 && len > self.max_len {
+            1
+        } else {
+            self.copies
+        }
+    }
+}
+
+/// Largest datagram, in bytes, that punched sockets created from now on send
+/// more than once; 0 (the default) copies every datagram. An instance sets it
+/// from its `faketcp_tx_copies_max_len` flag.
+static TX_COPIES_MAX_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets the largest datagram that gets the extra copies (0: all of them).
+pub fn set_tx_copies_max_len(max_len: usize) {
+    if TX_COPIES_MAX_LEN.swap(max_len, Ordering::Relaxed) != max_len {
+        info!(max_len, "FakeTCP punch copies limited to small datagrams");
+    }
+}
+
+/// Received data segments after which a punched socket sends a bare ACK, when
+/// nothing it sent in between carried the acknowledgement. 1 (the default)
+/// acknowledges every segment. Every segment a socket sends carries its
+/// current ACK, so on a two-way flow (a transfer and its inner TCP ACKs) the
+/// bare ACKs mostly disappear. An instance sets it from `faketcp_ack_every`.
+static ACK_EVERY: AtomicU32 = AtomicU32::new(1);
+const MAX_ACK_EVERY: u32 = 64;
+/// While segments keep arriving, a bare ACK goes out at least this often.
+const ACK_MAX_DELAY: time::Duration = time::Duration::from_millis(20);
+
+/// Sets how many received segments a bare ACK may cover (clamped to 1-64)
+/// for punched sockets created from now on.
+pub fn set_ack_every(segments: u32) {
+    let segments = segments.clamp(1, MAX_ACK_EVERY);
+    if ACK_EVERY.swap(segments, Ordering::Relaxed) != segments {
+        info!(segments, "FakeTCP punch bare ACK interval configured");
+    }
+}
+
+/// Microseconds since the first call: a clock an atomic can hold.
+fn monotonic_micros() -> u64 {
+    static EPOCH: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    EPOCH.elapsed().as_micros() as u64
 }
 
 /// Whether punched FakeTCP sockets created from now on offer FEC (advertise
@@ -391,6 +458,13 @@ pub struct Socket {
     tx_redundancy: TxRedundancy,
     tx_datagram_id: AtomicU32,
     rx_redundant: std::sync::Mutex<RedundantWindow>,
+    /// Received segments a bare ACK may cover ([`set_ack_every`]); 1 on
+    /// sockets that did not capture a handshake.
+    ack_every: u32,
+    /// Data segments received since this socket last sent anything.
+    rx_unacked: AtomicU32,
+    /// When this socket last sent anything ([`monotonic_micros`]).
+    ack_sent_at: AtomicU64,
     /// Whether the peer advertised [`fec::CAPABLE_WINDOW`]; once seen, it
     /// holds for the life of the socket.
     peer_fec: AtomicBool,
@@ -445,6 +519,13 @@ impl Socket {
                 },
                 tx_datagram_id: AtomicU32::new(0),
                 rx_redundant: Default::default(),
+                ack_every: if state == State::Capturing {
+                    ACK_EVERY.load(Ordering::Relaxed)
+                } else {
+                    1
+                },
+                rx_unacked: AtomicU32::new(0),
+                ack_sent_at: AtomicU64::new(monotonic_micros()),
                 peer_fec: Default::default(),
                 fec_tx: Default::default(),
                 fec_rx: Default::default(),
@@ -487,6 +568,11 @@ impl Socket {
     }
 
     #[cfg(test)]
+    pub(super) fn set_ack_every(&mut self, segments: u32) {
+        self.ack_every = segments.clamp(1, MAX_ACK_EVERY);
+    }
+
+    #[cfg(test)]
     pub(super) fn set_fec(&mut self, enabled: bool) {
         self.fec_enabled = enabled && self.captured_handshake;
     }
@@ -502,6 +588,12 @@ impl Socket {
     fn build_tcp_packet(&self, flags: u8, payload: Option<&[u8]>) -> Bytes {
         let ack = self.ack.load(Ordering::Relaxed);
         self.last_ack.store(ack, Ordering::Relaxed);
+        if self.ack_every > 1 {
+            // Whatever goes out carries the ACK.
+            self.rx_unacked.store(0, Ordering::Relaxed);
+            self.ack_sent_at
+                .store(monotonic_micros(), Ordering::Relaxed);
+        }
 
         build_tcp_packet_with_window(
             self.local_mac,
@@ -572,7 +664,7 @@ impl Socket {
         // Each copy is its own segment with fresh sequence space, so the path
         // sees ordinary forward data rather than retransmissions. Spacing the
         // copies keeps one short loss burst from taking all of them.
-        for copy in 1..redundancy.copies {
+        for copy in 1..redundancy.copies_for(payload.len()) {
             let segment = self.build_data_segment(&framed);
             let delay = redundancy.spacing * u32::from(copy);
             match tokio::runtime::Handle::try_current() {
@@ -877,9 +969,11 @@ impl Socket {
                         // Explicit raw ACK progress also works for one-way
                         // traffic after loss; it never depends on an opposite
                         // business datagram being sent.
-                        let _ = self
-                            .tun
-                            .try_send(&self.build_tcp_packet(TCP_FLAG_ACK, None));
+                        if self.bare_ack_due() {
+                            let _ = self
+                                .tun
+                                .try_send(&self.build_tcp_packet(TCP_FLAG_ACK, None));
+                        }
                         if numbered {
                             let report = self
                                 .fec_rx
@@ -997,6 +1091,19 @@ impl Socket {
                 State::Idle | State::Capturing => return None,
             }
         }
+    }
+
+    /// Whether the data segment just received needs a bare ACK: always with
+    /// `ack_every` 1; otherwise once `ack_every` segments arrived since this
+    /// socket last sent anything, or [`ACK_MAX_DELAY`] passed.
+    fn bare_ack_due(&self) -> bool {
+        if self.ack_every <= 1 {
+            return true;
+        }
+        let unacked = self.rx_unacked.fetch_add(1, Ordering::Relaxed) + 1;
+        unacked >= self.ack_every
+            || monotonic_micros().saturating_sub(self.ack_sent_at.load(Ordering::Relaxed))
+                >= ACK_MAX_DELAY.as_micros() as u64
     }
 
     pub(super) fn validate_write(&self, length: usize) -> std::io::Result<()> {

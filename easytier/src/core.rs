@@ -1733,6 +1733,8 @@ mod tests {
         // The gateway keeps the default single copy; the client asks for two.
         assert_eq!(defaults.faketcp_tx_copies, 1);
         assert_eq!(defaults.faketcp_tx_spacing_ms, 2);
+        assert_eq!(defaults.faketcp_tx_copies_max_len, 0);
+        assert_eq!(defaults.faketcp_ack_every, 1);
         for argv in [
             &["--faketcp-tx-copies", "2"][..],
             &["--faketcp-tx-copies=2"],
@@ -1755,6 +1757,9 @@ mod tests {
             "4",
             "--faketcp-tx-spacing-ms",
             "5",
+            "--faketcp-tx-copies-max-len=400",
+            "--faketcp-ack-every",
+            "8",
         ]);
         assert!(tuned.faketcp_fec);
         assert!(tuned.faketcp_pacer);
@@ -1763,6 +1768,8 @@ mod tests {
         assert_eq!(tuned.faketcp_spray_ttl, 6);
         assert_eq!(tuned.faketcp_tx_copies, 4);
         assert_eq!(tuned.faketcp_tx_spacing_ms, 5);
+        assert_eq!(tuned.faketcp_tx_copies_max_len, 400);
+        assert_eq!(tuned.faketcp_ack_every, 8);
     }
 
     #[test]

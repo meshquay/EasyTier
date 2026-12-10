@@ -17,6 +17,10 @@ pub(crate) struct FakeTcpSettings {
     pub pacer: bool,
     pub tx_copies: u8,
     pub tx_spacing: std::time::Duration,
+    /// Largest datagram that gets the copies; 0 copies every datagram.
+    pub tx_copies_max_len: usize,
+    /// Received segments one bare ACK may cover.
+    pub ack_every: u32,
 }
 
 impl FakeTcpSettings {
@@ -27,12 +31,17 @@ impl FakeTcpSettings {
             // set_tx_redundancy clamps both to the supported range.
             tx_copies: flags.faketcp_tx_copies.min(u32::from(u8::MAX)) as u8,
             tx_spacing: std::time::Duration::from_millis(u64::from(flags.faketcp_tx_spacing_ms)),
+            tx_copies_max_len: flags.faketcp_tx_copies_max_len as usize,
+            // set_ack_every clamps it to 1-64.
+            ack_every: flags.faketcp_ack_every,
         }
     }
 
     pub(crate) fn apply(self) {
         stack::set_fec_enabled(self.fec);
         stack::set_tx_redundancy(self.tx_copies, self.tx_spacing);
+        stack::set_tx_copies_max_len(self.tx_copies_max_len);
+        stack::set_ack_every(self.ack_every);
         easytier_core::tunnel::pacer::set_pacing_enabled(self.pacer);
     }
 }
@@ -583,6 +592,8 @@ mod tests {
                 pacer: false,
                 tx_copies: 1,
                 tx_spacing: std::time::Duration::from_millis(2),
+                tx_copies_max_len: 0,
+                ack_every: 1,
             }
         );
     }
@@ -614,6 +625,8 @@ mod tests {
              faketcp_spray_ttl = 6
              faketcp_tx_copies = 300
              faketcp_tx_spacing_ms = 7
+             faketcp_tx_copies_max_len = 400
+             faketcp_ack_every = 8
 ",
         )
         .unwrap();
@@ -629,6 +642,8 @@ mod tests {
                 // Saturates here; set_tx_redundancy clamps it to 8.
                 tx_copies: u8::MAX,
                 tx_spacing: std::time::Duration::from_millis(7),
+                tx_copies_max_len: 400,
+                ack_every: 8,
             }
         );
     }

@@ -43,6 +43,8 @@ These are not sent between peers.
 | `common.Flags` | 53 | `faketcp_spray_ttl` | in use | Giga | Hop limit of the sprayed SYNs; 0 keeps the OS default. | As for 48. |
 | `common.Flags` | 54 | `faketcp_tx_copies` | in use | Giga | Copies of each datagram sent over a punched FakeTCP link, 1-8 (default 1; the client passes 2 for its uplink). | As for 48. |
 | `common.Flags` | 55 | `faketcp_tx_spacing_ms` | in use | Giga | Gap between those copies, at most 20 ms (default 2 ms). | As for 48. |
+| `common.Flags` | 1001 | `faketcp_tx_copies_max_len` | in use | Giga | Largest datagram that gets those copies; larger ones go once (default 0: all). | As for 48: a 2.6.3 node ignores it. Sender-local: copied and single datagrams share the numbered envelope, so receivers of every FakeTCP version deliver each once. |
+| `common.Flags` | 1002 | `faketcp_ack_every` | in use | Giga | Received FakeTCP segments one bare ACK may cover, 1-64 (default 1: every segment). | As for 48. Sender-local: receivers ignore bare ACKs. |
 | `api_manage.NetworkConfig` | 81 | `enable_faketcp_hole_punching` | in use | Giga | Managed-config switch for FakeTCP hole punching. | 2.6.3's `NetworkConfig` ends at 65; a 2.6.3 node or web console ignores 81. |
 | `core.peer.Route` | 1101 | `supports_faketcp_punch` | in use | Giga | Copy of `RoutePeerInfo` 1101 in the core's route list, read by the hole-punch candidates. | Local API only. |
 
